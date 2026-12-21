@@ -523,6 +523,22 @@ async def cleanup_loop():
         await asyncio.sleep(6 * 3600)
 
 
+def drop_privileges():
+    """Стартуем от root, чиним права на папку с базой (bind mount Docker создаёт от root)
+    и дальше работаем от обычного пользователя."""
+    if os.getuid() != 0:
+        return
+    uid, gid = int(os.environ.get("RUN_UID", "1000")), int(os.environ.get("RUN_GID", "1000"))
+    data_dir = os.path.dirname(DB_PATH) or "."
+    os.makedirs(data_dir, exist_ok=True)
+    for root, dirs, files in os.walk(data_dir):
+        for name in [root] + [os.path.join(root, f) for f in dirs + files]:
+            os.chown(name, uid, gid)
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+
+
 async def main():
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     await db.init()
@@ -546,4 +562,5 @@ async def main():
 
 
 if __name__ == "__main__":
+    drop_privileges()
     asyncio.run(main())
