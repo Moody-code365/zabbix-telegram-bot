@@ -6,9 +6,9 @@ from datetime import datetime
 
 SEV_EMOJI = {2: "🟡", 3: "🟠", 4: "🔴", 5: "⛔"}
 
-from config import (KEY_ISP1_UTIL, KEY_ISP2_UTIL, KEY_ISP_ACTIVE, NET_HOST, PING_LABEL,
-                    PING_LOSS_KEY, PING_RTT_KEY, SITES, VOIP_LABEL, VOIP_RTT_KEY, VOIP_TOTAL,
-                    VOIP_UP_KEY)
+import peers
+from config import (KEY_ISP1_UTIL, KEY_ISP2_UTIL, KEY_ISP_ACTIVE, NETS, PING_LABEL, SITES,
+                    VOIP_LABEL, VOIP_TOTAL)
 
 
 WD = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
@@ -114,30 +114,52 @@ async def build_report(zbx, tz, hours: int = 24):
             issues.append(f"{s['title']}: ISP1 упирался в тариф ({p1:.0f}%)")
         chart.append((s["title"], u1, u2))
 
-    # --- интернет и телефония ---
-    keys = [k for k in (PING_RTT_KEY, PING_LOSS_KEY, VOIP_UP_KEY, VOIP_RTT_KEY) if k]
-    net = await _items(zbx, NET_HOST, keys) if NET_HOST and keys else {}
-    g = await _hist(zbx, net.get(PING_RTT_KEY), since)
-    gl = await _hist(zbx, net.get(PING_LOSS_KEY), since)
-    rc = await _hist(zbx, net.get(VOIP_UP_KEY), since)
-    rr = await _hist(zbx, net.get(VOIP_RTT_KEY), since)
-    clocks += [t for t, _ in g + rc]
+    # --- интернет и телефония, по каждой площадке ---
+    net_lines = []
+    for net in NETS:
+        keys = [k for k in (net["rtt"], net["loss"], net["vup"], net["vrtt"]) if k]
+        items = await _items(zbx, net["host"], keys) if keys else {}
+        g = await _hist(zbx, items.get(net["rtt"]), since)
+        gl = await _hist(zbx, items.get(net["loss"]), since)
+        rc = await _hist(zbx, items.get(net["vup"]), since)
+        rr = await _hist(zbx, items.get(net["vrtt"]), since)
+        clocks += [t for t, _ in g + rc]
+        src = f" из {html.escape(net['from'])}" if net["from"] else ""
+        net_lines += ["", f"🌐 <b>Связь{src}</b> (через текущего провайдера)"]
+        if not (g or rc):
+            net_lines.append("   нет данных")
+        okg = [v for _, v in g if v > 0]
+        if okg:
+            txt = f"   {PING_LABEL}: в среднем {sum(okg) / len(okg) * 1000:.0f} мс"
+            if gl:
+                txt += f", худшие потери {max(v for _, v in gl):.0f}%"
+            net_lines.append(txt)
+        if rc:
+            txt = f"   ☎️ {VOIP_LABEL}: минимум отвечало {min(v for _, v in rc):.0f}" + (f" из {VOIP_TOTAL}" if VOIP_TOTAL else "")
+            okr = [v for _, v in rr if v > 0]
+            if okr:
+                txt += f", средний пинг {sum(okr) / len(okr) * 1000:.0f} мс"
+            net_lines.append(txt)
+    peer_lines = []
+    for f in await peers.find_items(zbx):
+        rtt = await _hist(zbx, f["rtt"], since)
+        loss = await _hist(zbx, f["loss"], since)
+        up = await _hist(zbx, f["up"], since)
+        parts = []
+        okr = [v for _, v in rtt if v > 0]
+        if okr:
+            parts.append(f"в среднем {sum(okr) / len(okr) * 1000:.0f} мс, пик {max(okr) * 1000:.0f} мс")
+        if loss:
+            parts.append(f"средние потери {sum(v for _, v in loss) / len(loss):.1f}%")
+        down = _time_on(up, 0.0, until) if up else 0
+        if down >= 120:
+            parts.append(f"не отвечал {fmt_dur(down)}")
+            issues.append(f"{f['label']} не отвечал {fmt_dur(down)}")
+        peer_lines.append(f"• {html.escape(f['label'])}: " + ("; ".join(parts) if parts else "нет данных"))
     first = min(clocks) if clocks else None
     data_days = {datetime.fromtimestamp(t, tz).date() for t in clocks}
     covered = (until - first) if first else 0
     partial = first is None or covered < (until - since) * 0.9
-    net_lines = []
-    if g:
-        avg = sum(v for _, v in g if v > 0) / max(1, sum(1 for _, v in g if v > 0)) * 1000
-        net_lines.append(f"🌐 {PING_LABEL}: в среднем {avg:.0f} мс, худшие потери {max(v for _, v in gl):.0f}%"
-                         if gl else f"🌐 {PING_LABEL}: в среднем {avg:.0f} мс")
-    if rc:
-        mn = min(v for _, v in rc)
-        txt = f"☎️ {VOIP_LABEL}: минимум отвечало {mn:.0f}" + (f" из {VOIP_TOTAL}" if VOIP_TOTAL else "")
-        if rr:
-            txt += f", средний пинг {sum(v for _, v in rr) / len(rr) * 1000:.0f} мс"
-        net_lines.append(txt)
-
     # --- вердикт ---
     big = [r for r in rows if r["sev"] >= 4]
     word = "День" if hours <= 24 else "Неделя" if hours == 168 else "Период"
@@ -184,15 +206,41 @@ async def build_report(zbx, tz, hours: int = 24):
                 mark = "🔴" if big_d else ("🟡" if parts else "✅")
                 text.append(f"{mark} {WD[d.weekday()]} {d:%d.%m}: " + ("; ".join(parts) if parts else "тихо"))
             d += timedelta(days=1)
-    if net_lines:
-        text += [""] + net_lines
+    text += net_lines
+    if peer_lines:
+        text += ["", peers.title()] + peer_lines
     text += ["", f"🚨 Алертов за период: {len(rows)}"]
     text += problems_text
-    png = _chart(chart, tz)
+    png = _chart(chart, tz, hours)
     return "\n".join(text)[:1020], png, "\n".join(text)
 
 
-def _chart(chart, tz) -> bytes | None:
+HOURLY_AFTER_H = 48  # отчёты длиннее 48 ч рисуем по часам (среднее + пик), короче — поминутно
+
+
+def _with_gaps(points: list[tuple[int, float]], max_gap: int):
+    """Разрывает линию (NaN) там, где между точками дырка больше max_gap секунд."""
+    xs, ys = [], []
+    prev = None
+    for t, v in points:
+        if prev is not None and t - prev > max_gap:
+            xs.append(prev + 1)
+            ys.append(float("nan"))
+        xs.append(t)
+        ys.append(v)
+        prev = t
+    return xs, ys
+
+
+def _hourly(points: list[tuple[int, float]]):
+    """Среднее и максимум за каждый час: [(начало часа, среднее, пик)]."""
+    buckets: dict[int, list[float]] = {}
+    for t, v in points:
+        buckets.setdefault(t - t % 3600, []).append(v)
+    return [(h, sum(vs) / len(vs), max(vs)) for h, vs in sorted(buckets.items())]
+
+
+def _chart(chart, tz, hours: int = 24) -> bytes | None:
     if not any(u1 or u2 for _, u1, u2 in chart):
         return None
     import matplotlib
@@ -200,20 +248,36 @@ def _chart(chart, tz) -> bytes | None:
     import matplotlib.dates as mdates
     import matplotlib.pyplot as plt
 
-    fig, axes = plt.subplots(len(chart), 1, figsize=(12, 3.2 * len(chart)), squeeze=False)
+    hourly = hours > HOURLY_AFTER_H
+    colors = {"ISP1": "#2a6fdb", "ISP2": "#e8590c"}
+    fig, axes = plt.subplots(len(chart), 1, figsize=(12, 3.4 * len(chart)), squeeze=False)
     for ax, (title, u1, u2) in zip(axes[:, 0], chart):
         for data, label in ((u1, "ISP1"), (u2, "ISP2")):
-            if data:
-                ax.plot([datetime.fromtimestamp(t, tz) for t, _ in data], [v for _, v in data],
-                        linewidth=1.4, label=label)
-        ax.axhline(95, linestyle="--", linewidth=1, alpha=0.5)
+            if not data:
+                continue
+            c = colors[label]
+            if hourly:
+                hv = _hourly(data)
+                xs, avg = _with_gaps([(h, a) for h, a, _ in hv], 2 * 3600)
+                _, peak = _with_gaps([(h, p) for h, _, p in hv], 2 * 3600)
+                dx = [datetime.fromtimestamp(x + 1800, tz) for x in xs]  # точка в середине часа
+                ax.fill_between(dx, avg, peak, color=c, alpha=0.18, linewidth=0)
+                ax.plot(dx, peak, color=c, linewidth=0.8, alpha=0.7, label=f"{label}: пик за час")
+                ax.plot(dx, avg, color=c, linewidth=1.8, label=f"{label}: среднее за час")
+            else:
+                xs, ys = _with_gaps(data, 5 * 60)
+                ax.plot([datetime.fromtimestamp(x, tz) for x in xs], ys, color=c, linewidth=1.4, label=label)
+        ax.axhline(95, linestyle="--", linewidth=1, alpha=0.5, color="#888")
         ax.set_ylim(0, 105)
         ax.set_title(f"{title}: загрузка от тарифа, %", fontsize=11)
         ax.grid(alpha=0.3)
-        ax.legend(loc="upper left")
-        span = (data[-1][0] - data[0][0]) if data else 0
-        fmt = "%d.%m" if span > 2 * 86400 else "%H:%M"
-        ax.xaxis.set_major_formatter(mdates.DateFormatter(fmt, tz=tz))
+        ax.legend(loc="upper left", fontsize=8, ncol=2 if hourly else 1)
+        if hourly:
+            ax.xaxis.set_major_locator(mdates.DayLocator(tz=tz))
+            ax.xaxis.set_minor_locator(mdates.HourLocator(byhour=[6, 12, 18], tz=tz))
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%d.%m", tz=tz))
+        else:
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=tz))
     fig.tight_layout()
     buf = io.BytesIO()
     fig.savefig(buf, format="png", dpi=110)

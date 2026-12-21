@@ -42,17 +42,38 @@ KEY_ISP_ACTIVE = _env("KEY_ISP_ACTIVE", "isp.active")   # 1 = ISP1, 2 = ISP2
 KEY_ISP1_UTIL = _env("KEY_ISP1_UTIL", "isp1.util")      # % от тарифа
 KEY_ISP2_UTIL = _env("KEY_ISP2_UTIL", "isp2.util")
 
-# Проверка интернета (необязательно)
-NET_HOST = _env("NET_HOST")
-PING_LABEL = _env("PING_LABEL", "Интернет")
-PING_RTT_KEY = _env("PING_RTT_KEY")       # секунды, например icmppingsec[1.1.1.1]
-PING_LOSS_KEY = _env("PING_LOSS_KEY")     # %, например icmppingloss[1.1.1.1]
+# Проверки интернета по площадкам (необязательно): см. _nets() ниже и .env.example
+PING_LABEL = _env("PING_LABEL", "Интернет")   # что пингуем, например Google
+
+# Пинг до других площадок (необязательно): "Название=хост@адрес;..." — см. bot/peers.py
+PEER_PINGS = _env("PEER_PINGS")
+PEER_FROM = _env("PEER_FROM")          # откуда пингуем (где стоит Zabbix)
 
 # Телефония / любой сервис из нескольких узлов (необязательно)
 VOIP_LABEL = _env("VOIP_LABEL", "Телефония")
-VOIP_UP_KEY = _env("VOIP_UP_KEY")         # сколько узлов отвечает
-VOIP_RTT_KEY = _env("VOIP_RTT_KEY")       # средний пинг, секунды
 VOIP_TOTAL = int(_env("VOIP_TOTAL", "0") or 0)
+
+
+def _nets() -> list[dict]:
+    """Источники проверок интернета: NET_* — первый, NET2_*, NET3_* … — следующие площадки.
+    У каждого: хост, откуда пингуем, ключи пинга/потерь и сервиса из нескольких узлов."""
+    out = []
+    for n in ("", "2", "3", "4", "5"):
+        host = _env(f"NET{n}_HOST")
+        if not host:
+            continue
+        out.append({
+            "host": host,
+            "from": _env(f"NET{n}_FROM") or _env(f"PING{n}_FROM"),
+            "rtt": _env(f"PING{n}_RTT_KEY"),
+            "loss": _env(f"PING{n}_LOSS_KEY"),
+            "vup": _env(f"VOIP{n}_UP_KEY"),
+            "vrtt": _env(f"VOIP{n}_RTT_KEY"),
+        })
+    return out
+
+
+NETS = _nets()
 
 
 def missing() -> list[str]:

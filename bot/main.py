@@ -22,9 +22,10 @@ from aiohttp import web
 
 from config import (ALLOWED, BOT_TOKEN, BOT_ZBX_USER, CHAT_ID, DB_PATH,
                     KEY_ISP1_UTIL, KEY_ISP2_UTIL, KEY_ISP_ACTIVE, MORNING_HOUR,
-                    NET_HOST, PING_LABEL, PING_LOSS_KEY, PING_RTT_KEY, REPORT_DAYS,
-                    REPORT_HOURS, REPORT_TIME, SITES, TZ, VOIP_LABEL, VOIP_RTT_KEY,
-                    VOIP_TOTAL, VOIP_UP_KEY, WEBHOOK_SECRET, ZBX_TOKEN, ZBX_URL, missing)
+                    NETS, PING_LABEL, REPORT_DAYS,
+                    REPORT_HOURS, REPORT_TIME, SITES, TZ, VOIP_LABEL,
+                    VOIP_TOTAL, WEBHOOK_SECRET, ZBX_TOKEN, ZBX_URL, missing)
+import peers
 from report import build_report
 from storage import Storage
 from zbx import Zabbix, ZabbixError
@@ -403,8 +404,6 @@ async def cmd_status(m: Message):
     try:
         hosts = [h for s in SITES for h in s["hosts"]]
         v = await last_values(hosts, [KEY_ISP_ACTIVE, KEY_ISP1_UTIL, KEY_ISP2_UTIL]) if hosts else {}
-        net_keys = [k for k in (PING_RTT_KEY, PING_LOSS_KEY, VOIP_UP_KEY, VOIP_RTT_KEY) if k]
-        n = await last_values([NET_HOST], net_keys) if NET_HOST and net_keys else {}
         lines = [f"📡 <b>Сейчас, {now_hm()}</b>"]
         for s in SITES:
             active = None
@@ -420,17 +419,25 @@ async def cmd_status(m: Message):
             if fresh(u1) and fresh(u2):
                 load = f"\n   загрузка: ISP1 {float(u1['lastvalue']):.0f}%, ISP2 {float(u2['lastvalue']):.0f}% от тарифа"
             lines.append(f"\n<b>{html.escape(s['title'])}</b>: сидим на {act}{load}")
-        g = n.get((NET_HOST, PING_RTT_KEY))
-        gl = n.get((NET_HOST, PING_LOSS_KEY))
-        rc = n.get((NET_HOST, VOIP_UP_KEY))
-        rr = n.get((NET_HOST, VOIP_RTT_KEY))
-        if fresh(g):
-            lines.append(f"\n🌐 {html.escape(PING_LABEL)}: {float(g['lastvalue']) * 1000:.0f} мс"
-                         + (f", потери {float(gl['lastvalue']):.0f}%" if fresh(gl) else ""))
-        if fresh(rc):
-            total = f" из {VOIP_TOTAL}" if VOIP_TOTAL else ""
-            lines.append(f"☎️ {html.escape(VOIP_LABEL)}: отвечает {rc['lastvalue']}{total}"
-                         + (f", пинг {float(rr['lastvalue']) * 1000:.0f} мс" if fresh(rr) else ""))
+        for net in NETS:
+            keys = [k for k in (net["rtt"], net["loss"], net["vup"], net["vrtt"]) if k]
+            n = await last_values([net["host"]], keys) if keys else {}
+            g, gl = n.get((net["host"], net["rtt"])), n.get((net["host"], net["loss"]))
+            rc, rr = n.get((net["host"], net["vup"])), n.get((net["host"], net["vrtt"]))
+            src = f" из {html.escape(net['from'])}" if net["from"] else ""
+            lines.append(f"\n🌐 <b>Связь{src}</b> (через текущего провайдера)")
+            if not (fresh(g) or fresh(rc)):
+                lines.append("   нет данных")
+            if fresh(g):
+                lines.append(f"   {html.escape(PING_LABEL)}: {float(g['lastvalue']) * 1000:.0f} мс"
+                             + (f", потери {float(gl['lastvalue']):.0f}%" if fresh(gl) else ""))
+            if fresh(rc):
+                total = f" из {VOIP_TOTAL}" if VOIP_TOTAL else ""
+                lines.append(f"   ☎️ {html.escape(VOIP_LABEL)}: отвечает {float(rc['lastvalue']):.0f}{total}"
+                             + (f", пинг {float(rr['lastvalue']) * 1000:.0f} мс" if fresh(rr) else ""))
+        found = await peers.find_items(zbx)
+        if found:
+            lines += ["", peers.title()] + peers.status_lines(found)
         probs = await zbx.call("problem.get", {"output": ["eventid", "acknowledged"], "severities": [2, 3, 4, 5]})
         unacked = sum(1 for x in probs if x["acknowledged"] == "0")
         lines.append(f"\n🚨 Открытых проблем: {len(probs)}" + (f", не принято: {unacked}" if unacked else ""))
