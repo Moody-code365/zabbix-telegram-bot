@@ -8,6 +8,7 @@ import html
 import io
 import logging
 import os
+import re
 import time
 from datetime import datetime, timedelta
 
@@ -475,7 +476,8 @@ async def send_report(chat_id: int, hours: int = 0):
 async def cmd_report(m: Message):
     if not allowed(m.from_user.id):
         return
-    arg = (m.text or "").split()[1:]
+    # «/report 1», «/report@bot 1», «/report 1@bot» — убираем упоминание бота где угодно
+    arg = re.sub(r"@\w+", " ", m.text or "").split()[1:]
     hours = int(arg[0]) * 24 if arg and arg[0].isdigit() else 0  # /report 1 = за сутки
     try:
         await send_report(m.chat.id, hours)

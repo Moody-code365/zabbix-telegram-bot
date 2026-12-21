@@ -83,12 +83,14 @@ async def build_report(zbx, tz, hours: int = 24):
 
     # --- провайдеры ---
     site_lines, chart, per_day_isp2 = [], [], {}
+    clocks = []  # когда вообще были данные (для «нет данных»)
     for s in SITES:
         its = await _items(zbx, s["hosts"][0], [KEY_ISP_ACTIVE, KEY_ISP1_UTIL, KEY_ISP2_UTIL])
         act = await _hist(zbx, its.get(KEY_ISP_ACTIVE), since)
         u1 = await _hist(zbx, its.get(KEY_ISP1_UTIL), since)
         u2 = await _hist(zbx, its.get(KEY_ISP2_UTIL), since)
         on2 = _time_on(act, 2.0, until)
+        clocks += [t for t, _ in act + u1 + u2]
         for (t, v), nxt in zip(act, act[1:] + [(until, None)]):
             if v == 2.0:
                 d = datetime.fromtimestamp(t, tz).date()
@@ -97,7 +99,10 @@ async def build_report(zbx, tz, hours: int = 24):
         p1 = max((v for _, v in u1), default=None)
         p2 = max((v for _, v in u2), default=None)
         line = f"<b>{html.escape(s['title'])}</b>: "
-        line += f"на резерве ISP2 {fmt_dur(on2)}" if on2 >= 300 else "весь день на ISP1"
+        if not (act or u1 or u2):
+            line += "нет данных"
+        else:
+            line += f"на резерве ISP2 {fmt_dur(on2)}" if on2 >= 300 else "всё время на ISP1"
         if p1 is not None:
             line += f"; пик загрузки ISP1 {p1:.0f}%"
         if p2 is not None:
@@ -116,6 +121,11 @@ async def build_report(zbx, tz, hours: int = 24):
     gl = await _hist(zbx, net.get(PING_LOSS_KEY), since)
     rc = await _hist(zbx, net.get(VOIP_UP_KEY), since)
     rr = await _hist(zbx, net.get(VOIP_RTT_KEY), since)
+    clocks += [t for t, _ in g + rc]
+    first = min(clocks) if clocks else None
+    data_days = {datetime.fromtimestamp(t, tz).date() for t in clocks}
+    covered = (until - first) if first else 0
+    partial = first is None or covered < (until - since) * 0.9
     net_lines = []
     if g:
         avg = sum(v for _, v in g if v > 0) / max(1, sum(1 for _, v in g if v > 0)) * 1000
@@ -131,7 +141,11 @@ async def build_report(zbx, tz, hours: int = 24):
     # --- вердикт ---
     big = [r for r in rows if r["sev"] >= 4]
     word = "День" if hours <= 24 else "Неделя" if hours == 168 else "Период"
-    if big:
+    if partial:
+        word = "За это время"
+    if first is None and not rows:
+        verdict = "🤷 Данных за этот период нет"
+    elif big:
         verdict = f"😬 {word} не очень: " + "; ".join(dict.fromkeys(r["name"] for r in big[:3]))
     elif issues:
         verdict = "🤏 В целом норм, но: " + "; ".join(issues)
@@ -143,7 +157,11 @@ async def build_report(zbx, tz, hours: int = 24):
     day = datetime.fromtimestamp(since, tz).strftime("%d.%m %H:%M")
     day2 = datetime.fromtimestamp(until, tz).strftime("%d.%m %H:%M")
     period = "неделю" if hours == 168 else (f"{hours // 24} дн" if hours % 24 == 0 and hours > 24 else f"{hours} ч")
-    text = [f"📋 <b>Отчёт за {period}</b> ({day} — {day2})", "", verdict, ""]
+    text = [f"📋 <b>Отчёт за {period}</b> ({day} — {day2})"]
+    if partial and first:
+        text.append(f"⚠️ Данные есть только с {datetime.fromtimestamp(first, tz):%d.%m %H:%M} "
+                    f"(за {fmt_dur(covered)}), раньше мониторинга не было")
+    text += ["", verdict, ""]
     text += site_lines
     if hours > 48:
         text += ["", "<b>По дням:</b>"]
@@ -160,8 +178,11 @@ async def build_report(zbx, tz, hours: int = 24):
                 parts.append(f"алертов {len(cnt)}" + (f" (серьёзных {big_d})" if big_d else ""))
             for k, v in res.items():
                 parts.append(f"{k} на резерве {fmt_dur(v)}")
-            mark = "🔴" if big_d else ("🟡" if parts else "✅")
-            text.append(f"{mark} {WD[d.weekday()]} {d:%d.%m}: " + ("; ".join(parts) if parts else "тихо"))
+            if d not in data_days and not cnt:
+                text.append(f"⚪ {WD[d.weekday()]} {d:%d.%m}: нет данных")
+            else:
+                mark = "🔴" if big_d else ("🟡" if parts else "✅")
+                text.append(f"{mark} {WD[d.weekday()]} {d:%d.%m}: " + ("; ".join(parts) if parts else "тихо"))
             d += timedelta(days=1)
     if net_lines:
         text += [""] + net_lines
