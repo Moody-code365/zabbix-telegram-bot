@@ -14,4 +14,4 @@ services:
 networks:
   zbx:
     external: true
-    name: ${ZBX_NETWORK:-zabbix-docker_zbx_net_backend}
+    name: ${ZBX_NETWORK:-zabbix-docker_backend}
