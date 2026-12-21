@@ -1,0 +1,17 @@
+services:
+  zbx-bot:
+    build: .
+    container_name: zbx-bot
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./data:/data
+    networks:
+      default: {}          # выход в интернет (Telegram)
+      zbx:                 # чтобы zabbix-server достучался до http://zbx-bot:8080
+        aliases: [zbx-bot]
+
+networks:
+  zbx:
+    external: true
+    name: ${ZBX_NETWORK:-zabbix-docker_zbx_net_backend}

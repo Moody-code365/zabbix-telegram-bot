@@ -1,0 +1,60 @@
+"""Все настройки берутся из переменных окружения (.env). В коде нет ничего про конкретный офис."""
+import os
+from zoneinfo import ZoneInfo
+
+
+def _env(name: str, default: str = "") -> str:
+    return os.environ.get(name, default).strip()
+
+
+def _sites(raw: str) -> list[dict]:
+    """SITES="Офис 1=router1;Офис 2=router2,router2-backup"
+    Первый хост площадки — основной (с него берётся загрузка), остальные — запасные пути опроса."""
+    out = []
+    for part in raw.split(";"):
+        if "=" not in part:
+            continue
+        title, hosts = part.split("=", 1)
+        hs = [h.strip() for h in hosts.split(",") if h.strip()]
+        if title.strip() and hs:
+            out.append({"title": title.strip(), "hosts": hs})
+    return out
+
+
+BOT_TOKEN = _env("BOT_TOKEN")
+CHAT_ID = int(_env("CHAT_ID", "0") or 0)
+ZBX_URL = _env("ZBX_URL")
+ZBX_TOKEN = _env("ZBX_TOKEN")
+WEBHOOK_SECRET = _env("WEBHOOK_SECRET")
+ALLOWED = {int(x) for x in _env("ALLOWED_USER_IDS").replace(" ", "").split(",") if x}
+TZ = ZoneInfo(_env("TZ", "UTC") or "UTC")
+DB_PATH = _env("DB_PATH", "/data/bot.db")
+BOT_ZBX_USER = _env("BOT_ZBX_USER", "telegram-bot")
+MORNING_HOUR = int(_env("MORNING_HOUR", "9"))
+
+REPORT_TIME = _env("REPORT_TIME", "02:00")           # пусто = отчёт выключен
+REPORT_DAYS = _env("REPORT_DAYS", "fri").lower()     # mon..sun через запятую или daily
+REPORT_HOURS = int(_env("REPORT_HOURS", "168"))      # 168 = неделя
+
+# Площадки и ключи элементов данных
+SITES = _sites(_env("SITES"))
+KEY_ISP_ACTIVE = _env("KEY_ISP_ACTIVE", "isp.active")   # 1 = ISP1, 2 = ISP2
+KEY_ISP1_UTIL = _env("KEY_ISP1_UTIL", "isp1.util")      # % от тарифа
+KEY_ISP2_UTIL = _env("KEY_ISP2_UTIL", "isp2.util")
+
+# Проверка интернета (необязательно)
+NET_HOST = _env("NET_HOST")
+PING_LABEL = _env("PING_LABEL", "Интернет")
+PING_RTT_KEY = _env("PING_RTT_KEY")       # секунды, например icmppingsec[1.1.1.1]
+PING_LOSS_KEY = _env("PING_LOSS_KEY")     # %, например icmppingloss[1.1.1.1]
+
+# Телефония / любой сервис из нескольких узлов (необязательно)
+VOIP_LABEL = _env("VOIP_LABEL", "Телефония")
+VOIP_UP_KEY = _env("VOIP_UP_KEY")         # сколько узлов отвечает
+VOIP_RTT_KEY = _env("VOIP_RTT_KEY")       # средний пинг, секунды
+VOIP_TOTAL = int(_env("VOIP_TOTAL", "0") or 0)
+
+
+def missing() -> list[str]:
+    return [n for n, v in (("BOT_TOKEN", BOT_TOKEN), ("CHAT_ID", CHAT_ID), ("ZBX_URL", ZBX_URL),
+                           ("ZBX_TOKEN", ZBX_TOKEN)) if not v]

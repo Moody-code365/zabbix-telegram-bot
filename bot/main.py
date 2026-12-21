@@ -1,0 +1,549 @@
+"""Telegram-бот для алертов Zabbix 8.0 с кнопками.
+
+Zabbix (медиатип-вебхук) -> POST http://zbx-bot:8080/zabbix -> сообщение в Telegram.
+Кнопки -> Zabbix API (event.acknowledge): принял, заглушить, закрыть.
+"""
+import asyncio
+import html
+import io
+import logging
+import os
+import time
+from datetime import datetime, timedelta
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.filters import Command
+from aiogram.types import (BufferedInputFile, CallbackQuery,
+                           InlineKeyboardButton, InlineKeyboardMarkup, Message)
+from aiohttp import web
+
+from config import (ALLOWED, BOT_TOKEN, BOT_ZBX_USER, CHAT_ID, DB_PATH,
+                    KEY_ISP1_UTIL, KEY_ISP2_UTIL, KEY_ISP_ACTIVE, MORNING_HOUR,
+                    NET_HOST, PING_LABEL, PING_LOSS_KEY, PING_RTT_KEY, REPORT_DAYS,
+                    REPORT_HOURS, REPORT_TIME, SITES, TZ, VOIP_LABEL, VOIP_RTT_KEY,
+                    VOIP_TOTAL, VOIP_UP_KEY, WEBHOOK_SECRET, ZBX_TOKEN, ZBX_URL, missing)
+from report import build_report
+from storage import Storage
+from zbx import Zabbix, ZabbixError
+
+_WD = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+SEV = {0: "⚪", 1: "🔵", 2: "🟡", 3: "🟠", 4: "🔴", 5: "⛔"}
+SEV_NAME = {0: "Без класса", 1: "Инфо", 2: "Warning", 3: "Average", 4: "High", 5: "Disaster"}
+
+if missing():
+    raise SystemExit("Не заполнено в .env: " + ", ".join(missing()))
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("zbx-bot")
+
+bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+zbx = Zabbix(ZBX_URL, ZBX_TOKEN)
+db = Storage(DB_PATH)
+router = Router()
+
+
+# ---------- помощники ----------
+def clean(v) -> str:
+    """Пустая строка вместо нераскрытого макроса вроде {EVENT.OPDATA}."""
+    s = str(v or "").strip()
+    if s.startswith("{") and s.endswith("}") and " " not in s:
+        return ""
+    return s
+
+
+def esc(v) -> str:
+    return html.escape(clean(v))
+
+
+def now_hm() -> str:
+    return datetime.now(TZ).strftime("%H:%M")
+
+
+def who(cb: CallbackQuery) -> str:
+    u = cb.from_user
+    name = u.full_name or u.username or str(u.id)
+    return name
+
+
+def allowed(user_id: int) -> bool:
+    return not ALLOWED or user_id in ALLOWED
+
+
+def render(data: dict) -> str:
+    text = data["head"]
+    if data.get("lines"):
+        text += "\n\n" + "\n".join(data["lines"])
+    return text[:4000]
+
+
+def keyboard(eventid: str, data: dict) -> InlineKeyboardMarkup | None:
+    if data.get("resolved"):
+        return None
+    row1 = []
+    if not data.get("acked"):
+        row1.append(InlineKeyboardButton(text="👀 Принял", callback_data=f"ack:{eventid}"))
+    row1.append(InlineKeyboardButton(text="🔕 Заглушить", callback_data=f"mute:{eventid}"))
+    row2 = [InlineKeyboardButton(text="📈 График", callback_data=f"graph:{eventid}")]
+    if data.get("manual_close"):
+        row2.append(InlineKeyboardButton(text="✅ Закрыть", callback_data=f"close:{eventid}"))
+    return InlineKeyboardMarkup(inline_keyboard=[row1, row2])
+
+
+def mute_keyboard(eventid: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="1 час", callback_data=f"m:{eventid}:1h"),
+         InlineKeyboardButton(text="4 часа", callback_data=f"m:{eventid}:4h"),
+         InlineKeyboardButton(text="До утра", callback_data=f"m:{eventid}:am")],
+        [InlineKeyboardButton(text="↩️ Назад", callback_data=f"back:{eventid}")],
+    ])
+
+
+async def refresh(eventid: str, rec: dict, markup="auto"):
+    data = rec["data"]
+    kb = keyboard(eventid, data) if markup == "auto" else markup
+    try:
+        await bot.edit_message_text(render(data), chat_id=rec["chat_id"],
+                                    message_id=rec["message_id"], reply_markup=kb)
+    except Exception as e:  # «message is not modified» и т.п.
+        log.info("edit skipped: %s", e)
+
+
+async def zbx_ack(eventid: str, action: int, message: str, **extra):
+    params = {"eventids": eventid, "action": action, "message": message, **extra}
+    try:
+        return await zbx.call("event.acknowledge", params)
+    except ZabbixError as e:
+        # уже подтверждено или уже закрыто — пишем хотя бы комментарий
+        if action & 2 and "acknowledg" in str(e).lower():
+            params["action"] = action & ~2
+            return await zbx.call("event.acknowledge", params)
+        raise
+
+
+# ---------- вебхук от Zabbix ----------
+async def handle_zabbix(request: web.Request) -> web.Response:
+    if WEBHOOK_SECRET and request.headers.get("X-Zabbix-Secret") != WEBHOOK_SECRET:
+        return web.Response(status=403, text="bad secret")
+    try:
+        p = await request.json()
+    except Exception:
+        return web.Response(status=400, text="bad json")
+    try:
+        await process_alert(p)
+    except Exception as e:
+        log.exception("alert failed")
+        return web.Response(status=500, text=str(e)[:300])  # Zabbix повторит отправку
+    return web.Response(text="ok")
+
+
+async def process_alert(p: dict):
+    eventid = clean(p.get("event_id"))
+    value = clean(p.get("event_value"))           # 1 — проблема, 0 — решено
+    is_update = clean(p.get("event_update_status")) == "1"
+    rec = await db.get(eventid) if eventid else None
+
+    # 1) Обновление (кто-то подтвердил/заглушил в Zabbix)
+    if is_update:
+        user = clean(p.get("event_update_user"))
+        if BOT_ZBX_USER in user or not rec:
+            return  # это наша же кнопка или сообщения у нас нет
+        line = f"✍️ {html.escape(user)} в Zabbix: {esc(p.get('event_update_action'))}"
+        msg = clean(p.get("event_update_message"))
+        if msg:
+            line += f" — {html.escape(msg)}"
+        rec["data"].setdefault("lines", []).append(line)
+        if "acknowledged" in clean(p.get("event_update_action")).lower():
+            rec["data"]["acked"] = True
+        await db.save(eventid, rec["chat_id"], rec["message_id"], rec["data"], int(time.time()))
+        await refresh(eventid, rec)
+        return
+
+    # 2) Проблема решена
+    if value == "0":
+        if rec:
+            d = rec["data"]
+            d["resolved"] = True
+            d["head"] = "✅ " + d["head"].split(" ", 1)[-1]
+            dur = clean(p.get("duration"))
+            d.setdefault("lines", []).append(
+                f"✅ Решено в {esc(p.get('recovery_time')) or now_hm()}" + (f", длилось {html.escape(dur)}" if dur else ""))
+            await db.save(eventid, rec["chat_id"], rec["message_id"], d, int(time.time()))
+            await refresh(eventid, rec)
+            await bot.send_message(rec["chat_id"], f"✅ Решено: <b>{esc(p.get('event_name'))}</b>"
+                                   + (f"\nДлилось: {html.escape(dur)}" if dur else ""),
+                                   reply_to_message_id=rec["message_id"])
+        else:
+            # сообщение «постфактум» (например, офис был без интернета) или старое событие
+            subject = esc(p.get("subject")) or esc(p.get("event_name"))
+            body = esc(p.get("message"))
+            await bot.send_message(CHAT_ID, f"✅ <b>{subject}</b>\n{body}".strip())
+        return
+
+    # 3) Напоминание (шаг 2 действия: через 30 мин никто не принял)
+    if rec:
+        if time.time() - rec["data"].get("sent", 0) < 20 * 60:
+            return  # повтор той же отправки от Zabbix
+        if rec["data"].get("acked") or rec["data"].get("resolved"):
+            return
+        age = clean(p.get("event_age"))
+        await bot.send_message(rec["chat_id"], f"⏰ Никто не принял уже {html.escape(age) or '30 минут'}",
+                               reply_to_message_id=rec["message_id"])
+        return
+
+    # 4) Новая проблема
+    try:
+        sev = int(clean(p.get("nseverity")) or 0)
+    except ValueError:
+        sev = 0
+    name = esc(p.get("event_name")) or esc(p.get("subject"))
+    desc = esc(p.get("trigger_description"))
+    op = esc(p.get("opdata"))
+    started = esc(p.get("event_time")) or now_hm()
+    head = f"{SEV.get(sev, '⚪')} <b>{name}</b>"
+    if desc:
+        head += f"\n{desc}"
+    if op:
+        head += f"\n📊 {op}"
+    head += f"\n🕒 с {started} · {SEV_NAME.get(sev, '')}"
+
+    manual_close = False
+    trig = clean(p.get("trigger_id"))
+    if trig:
+        try:
+            t = await zbx.call("trigger.get", {"triggerids": trig, "output": ["manual_close"]})
+            manual_close = bool(t) and t[0].get("manual_close") == "1"
+        except Exception as e:
+            log.warning("trigger.get: %s", e)
+
+    data = {"head": head, "lines": [], "acked": False, "resolved": False,
+            "manual_close": manual_close, "sent": time.time(), "name": name}
+    chat = CHAT_ID
+    msg = await bot.send_message(chat, render(data), reply_markup=keyboard(eventid, data))
+    if eventid:
+        await db.save(eventid, chat, msg.message_id, data, int(time.time()))
+
+
+# ---------- кнопки ----------
+async def load(cb: CallbackQuery, eventid: str):
+    if not allowed(cb.from_user.id):
+        await cb.answer("Нет доступа", show_alert=True)
+        return None
+    rec = await db.get(eventid)
+    if not rec:
+        await cb.answer("Это старое сообщение, бот его не помнит", show_alert=True)
+    return rec
+
+
+@router.callback_query(F.data.startswith("ack:"))
+async def on_ack(cb: CallbackQuery):
+    eventid = cb.data.split(":")[1]
+    rec = await load(cb, eventid)
+    if not rec:
+        return
+    name = who(cb)
+    try:
+        await zbx_ack(eventid, 2 | 4, f"Принял в Telegram: {name}")
+    except Exception as e:
+        log.exception("ack")
+        await cb.answer(f"Zabbix не принял: {str(e)[:150]}", show_alert=True)
+        return
+    rec["data"]["acked"] = True
+    rec["data"]["lines"].append(f"👀 Принял: {html.escape(name)}, {now_hm()}")
+    await db.save(eventid, rec["chat_id"], rec["message_id"], rec["data"], int(time.time()))
+    await refresh(eventid, rec)
+    await cb.answer("Отметил в Zabbix")
+
+
+@router.callback_query(F.data.startswith("mute:"))
+async def on_mute_menu(cb: CallbackQuery):
+    eventid = cb.data.split(":")[1]
+    if await load(cb, eventid):
+        await cb.message.edit_reply_markup(reply_markup=mute_keyboard(eventid))
+        await cb.answer()
+
+
+@router.callback_query(F.data.startswith("back:"))
+async def on_back(cb: CallbackQuery):
+    eventid = cb.data.split(":")[1]
+    rec = await load(cb, eventid)
+    if rec:
+        await cb.message.edit_reply_markup(reply_markup=keyboard(eventid, rec["data"]))
+        await cb.answer()
+
+
+@router.callback_query(F.data.startswith("m:"))
+async def on_mute(cb: CallbackQuery):
+    _, eventid, period = cb.data.split(":")
+    rec = await load(cb, eventid)
+    if not rec:
+        return
+    now = datetime.now(TZ)
+    if period == "1h":
+        until = now + timedelta(hours=1)
+    elif period == "4h":
+        until = now + timedelta(hours=4)
+    else:
+        until = now.replace(hour=MORNING_HOUR, minute=0, second=0, microsecond=0)
+        if until <= now:
+            until += timedelta(days=1)
+    name = who(cb)
+    try:
+        await zbx_ack(eventid, 32 | 4, f"Заглушил в Telegram до {until:%d.%m %H:%M}: {name}",
+                      suppress_until=int(until.timestamp()))
+    except Exception as e:
+        log.exception("mute")
+        await cb.answer(f"Zabbix не принял: {str(e)[:150]}", show_alert=True)
+        return
+    rec["data"]["lines"].append(f"🔕 Заглушено до {until:%H:%M}" + (" (утро)" if period == "am" else "")
+                                + f" — {html.escape(name)}")
+    await db.save(eventid, rec["chat_id"], rec["message_id"], rec["data"], int(time.time()))
+    await refresh(eventid, rec)
+    await cb.answer("Заглушил")
+
+
+@router.callback_query(F.data.startswith("close:"))
+async def on_close(cb: CallbackQuery):
+    eventid = cb.data.split(":")[1]
+    rec = await load(cb, eventid)
+    if not rec:
+        return
+    name = who(cb)
+    try:
+        await zbx_ack(eventid, 1 | 4, f"Закрыл вручную в Telegram: {name}")
+    except Exception as e:
+        log.exception("close")
+        await cb.answer(f"Zabbix не дал закрыть: {str(e)[:150]}", show_alert=True)
+        return
+    rec["data"]["lines"].append(f"✅ Закрыл вручную: {html.escape(name)}, {now_hm()}")
+    await db.save(eventid, rec["chat_id"], rec["message_id"], rec["data"], int(time.time()))
+    await refresh(eventid, rec)
+    await cb.answer("Закрыл")
+
+
+@router.callback_query(F.data.startswith("graph:"))
+async def on_graph(cb: CallbackQuery):
+    eventid = cb.data.split(":")[1]
+    rec = await load(cb, eventid)
+    if not rec:
+        return
+    await cb.answer("Рисую график…")
+    try:
+        png = await make_graph(eventid)
+    except Exception as e:
+        log.exception("graph")
+        await cb.message.reply(f"Не смог нарисовать график: {html.escape(str(e)[:200])}")
+        return
+    if not png:
+        await cb.message.reply("У этого алерта нет числовых данных для графика.")
+        return
+    await cb.message.reply_photo(BufferedInputFile(png, "graph.png"), caption="Последние 3 часа")
+
+
+async def make_graph(eventid: str) -> bytes | None:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
+
+    ev = await zbx.call("event.get", {"eventids": eventid, "output": ["objectid"]})
+    if not ev:
+        return None
+    tr = await zbx.call("trigger.get", {"triggerids": ev[0]["objectid"], "output": ["triggerid"],
+                                         "selectItems": ["itemid", "name", "value_type", "units"]})
+    items = [i for i in (tr[0]["items"] if tr else []) if i["value_type"] in ("0", "3")][:3]
+    if not items:
+        return None
+    since = int(time.time()) - 3 * 3600
+    fig, axes = plt.subplots(len(items), 1, figsize=(9, 2.6 * len(items)), squeeze=False)
+    for ax, it in zip(axes[:, 0], items):
+        hist = await zbx.call("history.get", {"history": int(it["value_type"]), "itemids": it["itemid"],
+                                               "time_from": since, "sortfield": "clock", "sortorder": "ASC",
+                                               "output": ["clock", "value"]})
+        xs = [datetime.fromtimestamp(int(h["clock"]), TZ) for h in hist]
+        ys = [float(h["value"]) for h in hist]
+        unit = it["units"]
+        if unit == "bps":
+            ys, unit = [y / 1e6 for y in ys], "Мбит/с"
+        elif unit == "s":
+            ys, unit = [y * 1000 for y in ys], "мс"
+        ax.plot(xs, ys, linewidth=1.6)
+        ax.set_title(f"{it['name']} ({unit})" if unit else it["name"], fontsize=10)
+        ax.grid(alpha=0.3)
+        ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M", tz=TZ))
+    fig.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=110)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+# ---------- команды ----------
+async def last_values(hosts: list[str], keys: list[str]) -> dict:
+    hs = await zbx.call("host.get", {"output": ["hostid", "host"], "filter": {"host": hosts}})
+    if not hs:
+        return {}
+    its = await zbx.call("item.get", {"hostids": [h["hostid"] for h in hs],
+                                      "output": ["hostid", "key_", "lastvalue", "lastclock"],
+                                      "filter": {"key_": keys}})
+    names = {h["hostid"]: h["host"] for h in hs}
+    return {(names[i["hostid"]], i["key_"]): i for i in its}
+
+
+def fresh(item, max_age=600):
+    return item and int(item.get("lastclock") or 0) > time.time() - max_age
+
+
+@router.message(Command("status"))
+async def cmd_status(m: Message):
+    if not allowed(m.from_user.id):
+        return
+    try:
+        hosts = [h for s in SITES for h in s["hosts"]]
+        v = await last_values(hosts, [KEY_ISP_ACTIVE, KEY_ISP1_UTIL, KEY_ISP2_UTIL]) if hosts else {}
+        net_keys = [k for k in (PING_RTT_KEY, PING_LOSS_KEY, VOIP_UP_KEY, VOIP_RTT_KEY) if k]
+        n = await last_values([NET_HOST], net_keys) if NET_HOST and net_keys else {}
+        lines = [f"📡 <b>Сейчас, {now_hm()}</b>"]
+        for s in SITES:
+            active = None
+            for h in s["hosts"]:
+                it = v.get((h, KEY_ISP_ACTIVE))
+                if fresh(it):
+                    active = it["lastvalue"]
+                    break
+            main = s["hosts"][0]
+            u1, u2 = v.get((main, KEY_ISP1_UTIL)), v.get((main, KEY_ISP2_UTIL))
+            act = {"1": "ISP1 (основной)", "2": "⚠️ ISP2 (резерв)"}.get(active, "нет данных")
+            load = ""
+            if fresh(u1) and fresh(u2):
+                load = f"\n   загрузка: ISP1 {float(u1['lastvalue']):.0f}%, ISP2 {float(u2['lastvalue']):.0f}% от тарифа"
+            lines.append(f"\n<b>{html.escape(s['title'])}</b>: сидим на {act}{load}")
+        g = n.get((NET_HOST, PING_RTT_KEY))
+        gl = n.get((NET_HOST, PING_LOSS_KEY))
+        rc = n.get((NET_HOST, VOIP_UP_KEY))
+        rr = n.get((NET_HOST, VOIP_RTT_KEY))
+        if fresh(g):
+            lines.append(f"\n🌐 {html.escape(PING_LABEL)}: {float(g['lastvalue']) * 1000:.0f} мс"
+                         + (f", потери {float(gl['lastvalue']):.0f}%" if fresh(gl) else ""))
+        if fresh(rc):
+            total = f" из {VOIP_TOTAL}" if VOIP_TOTAL else ""
+            lines.append(f"☎️ {html.escape(VOIP_LABEL)}: отвечает {rc['lastvalue']}{total}"
+                         + (f", пинг {float(rr['lastvalue']) * 1000:.0f} мс" if fresh(rr) else ""))
+        probs = await zbx.call("problem.get", {"output": ["eventid", "acknowledged"], "severities": [2, 3, 4, 5]})
+        unacked = sum(1 for x in probs if x["acknowledged"] == "0")
+        lines.append(f"\n🚨 Открытых проблем: {len(probs)}" + (f", не принято: {unacked}" if unacked else ""))
+        await m.answer("\n".join(lines))
+    except Exception as e:
+        log.exception("status")
+        await m.answer(f"Не смог достучаться до Zabbix: {html.escape(str(e)[:200])}")
+
+
+@router.message(Command("problems"))
+async def cmd_problems(m: Message):
+    if not allowed(m.from_user.id):
+        return
+    try:
+        probs = await zbx.call("problem.get", {"output": ["eventid", "name", "severity", "clock", "acknowledged"],
+                                               "severities": [2, 3, 4, 5], "sortfield": ["eventid"],
+                                               "sortorder": "DESC", "limit": 20})
+    except Exception as e:
+        await m.answer(f"Не смог достучаться до Zabbix: {html.escape(str(e)[:200])}")
+        return
+    if not probs:
+        await m.answer("✅ Проблем нет")
+        return
+    out = ["🚨 <b>Открытые проблемы</b>"]
+    for x in probs:
+        since = datetime.fromtimestamp(int(x["clock"]), TZ).strftime("%d.%m %H:%M")
+        mark = "👀" if x["acknowledged"] == "1" else "❗"
+        out.append(f"{SEV.get(int(x['severity']), '⚪')} {mark} {html.escape(x['name'])} — с {since}")
+    await m.answer("\n".join(out))
+
+
+async def send_report(chat_id: int, hours: int = 0):
+    caption, png, full = await build_report(zbx, TZ, hours or REPORT_HOURS)
+    if png and len(full) <= 1020:
+        await bot.send_photo(chat_id, BufferedInputFile(png, "report.png"), caption=full)
+    else:
+        await bot.send_message(chat_id, full[:4000])
+        if png:
+            await bot.send_photo(chat_id, BufferedInputFile(png, "report.png"))
+
+
+@router.message(Command("report"))
+async def cmd_report(m: Message):
+    if not allowed(m.from_user.id):
+        return
+    arg = (m.text or "").split()[1:]
+    hours = int(arg[0]) * 24 if arg and arg[0].isdigit() else 0  # /report 1 = за сутки
+    try:
+        await send_report(m.chat.id, hours)
+    except Exception as e:
+        log.exception("report")
+        await m.answer(f"Не смог собрать отчёт: {html.escape(str(e)[:200])}")
+
+
+async def report_loop():
+    if not REPORT_TIME:
+        return
+    hh, mm = (int(x) for x in REPORT_TIME.split(":"))
+    days = set(range(7)) if REPORT_DAYS in ("daily", "*", "") else {_WD[d.strip()[:3]] for d in REPORT_DAYS.split(",")}
+    while True:
+        now = datetime.now(TZ)
+        nxt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        while nxt <= now or nxt.weekday() not in days:
+            nxt += timedelta(days=1)
+        log.info("следующий отчёт: %s", nxt)
+        await asyncio.sleep((nxt - now).total_seconds())
+        try:
+            await send_report(CHAT_ID)
+        except Exception:
+            log.exception("daily report")
+
+
+@router.message(Command("id"))
+async def cmd_id(m: Message):
+    await m.answer(f"chat_id: <code>{m.chat.id}</code>\nтвой user_id: <code>{m.from_user.id}</code>")
+
+
+@router.message(Command("start", "help"))
+async def cmd_help(m: Message):
+    await m.answer("Я шлю алерты Zabbix сюда.\n/status — какой провайдер сейчас и загрузка\n"
+                   "/problems — открытые проблемы\n/report — отчёт за неделю (/report 1 — за сутки)\n/id — показать chat_id")
+
+
+# ---------- запуск ----------
+async def cleanup_loop():
+    while True:
+        try:
+            await db.cleanup(int(time.time()) - 30 * 86400)
+        except Exception:
+            log.exception("cleanup")
+        await asyncio.sleep(6 * 3600)
+
+
+async def main():
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    await db.init()
+    app = web.Application()
+    app.router.add_post("/zabbix", handle_zabbix)
+    app.router.add_get("/health", lambda r: web.Response(text="ok"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", 8080).start()
+    log.info("webhook слушает :8080/zabbix")
+
+    dp = Dispatcher()
+    dp.include_router(router)
+    await bot.delete_webhook(drop_pending_updates=False)
+    bg = [asyncio.create_task(cleanup_loop()), asyncio.create_task(report_loop())]  # noqa: F841
+    try:
+        await dp.start_polling(bot)
+    finally:
+        await zbx.close()
+        await runner.cleanup()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
