@@ -278,7 +278,7 @@ class PlainText(Base):
 
 
 class ReportGaps(unittest.IsolatedAsyncioTestCase):
-    async def test_empty_days_one_line(self):
+    async def test_empty_days_each_own_line(self):
         now = int(time.time())
 
         async def zcall(method, params):
@@ -297,5 +297,5 @@ class ReportGaps(unittest.IsolatedAsyncioTestCase):
 
         cap, png, full = await report.build_report(Z(), main.TZ, 168)
         gap_lines = [l for l in full.splitlines() if l.startswith("⚪") and "нет данных" in l]
-        self.assertEqual(len(gap_lines), 1, full)
-        self.assertIn("–", gap_lines[0])
+        self.assertGreaterEqual(len(gap_lines), 6, full)
+        self.assertTrue(all("–" not in l for l in gap_lines))
