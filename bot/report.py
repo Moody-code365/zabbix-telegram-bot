@@ -1,16 +1,16 @@
-"""Ежедневный отчёт: что было за последние 24 часа."""
+"""Отчёт по расписанию (по умолчанию неделя): проблемы, провайдеры, связь, график загрузки."""
+import asyncio
 import html
 import io
 import time
-from datetime import datetime
-
-SEV_EMOJI = {2: "🟡", 3: "🟠", 4: "🔴", 5: "⛔"}
+from datetime import datetime, timedelta
 
 import peers
 from config import (KEY_ISP1_UTIL, KEY_ISP2_UTIL, KEY_ISP_ACTIVE, NETS, PING_LABEL, SITES,
                     VOIP_LABEL, VOIP_TOTAL)
 
 
+SEV_EMOJI = {2: "🟡", 3: "🟠", 4: "🔴", 5: "⛔"}
 WD = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 
 
@@ -60,24 +60,33 @@ async def build_report(zbx, tz, hours: int = 24):
                                        "severities": [2, 3, 4, 5],
                                        "output": ["eventid", "name", "severity", "clock", "r_eventid"],
                                        "sortfield": ["clock"], "sortorder": "ASC"})
-    rids = [e["r_eventid"] for e in evs if e["r_eventid"] != "0"]
+    # проблемы, начавшиеся раньше периода: ещё открытые или закрывшиеся уже внутри периода
+    older = await zbx.call("event.get", {"source": 0, "object": 0, "value": 1, "time_from": since - 30 * 86400,
+                                         "time_till": since - 1, "severities": [2, 3, 4, 5],
+                                         "output": ["eventid", "name", "severity", "clock", "r_eventid"]})
+    rids = [e["r_eventid"] for e in evs + older if e["r_eventid"] != "0"]
     rec = {}
     if rids:
         for r in await zbx.call("event.get", {"eventids": rids, "output": ["eventid", "clock"]}):
             rec[r["eventid"]] = int(r["clock"])
     rows = []
+    for e in older:
+        end = rec.get(e["r_eventid"], until) if e["r_eventid"] != "0" else until
+        if end >= since:
+            evs.append(e)
     for e in evs:
-        start = int(e["clock"])
+        start = max(int(e["clock"]), since)  # длительность считаем только внутри периода
         end = rec.get(e["r_eventid"], until)
         rows.append({"name": e["name"], "sev": int(e["severity"]), "dur": end - start,
-                     "open": e["r_eventid"] == "0", "start": start})
+                     "open": e["r_eventid"] == "0", "start": start, "before": int(e["clock"]) < since})
     worst = max((r["sev"] for r in rows), default=0)
     if rows:
         top = sorted(rows, key=lambda r: (-r["sev"], -r["dur"]))[:5]
         for r in top:
             st = datetime.fromtimestamp(r["start"], tz).strftime("%H:%M" if hours <= 24 else "%d.%m %H:%M")
+            st = "начала периода" if r["before"] else st
             tail = "ещё не решено" if r["open"] else fmt_dur(r["dur"])
-            problems_text.append(f"{SEV_EMOJI.get(r['sev'], '⚪')} {r['name']} — с {st}, {tail}")
+            problems_text.append(f"{SEV_EMOJI.get(r['sev'], '⚪')} {html.escape(r['name'])} — с {st}, {tail}")
         if len(rows) > 5:
             problems_text.append(f"…и ещё {len(rows) - 5}")
 
@@ -87,9 +96,15 @@ async def build_report(zbx, tz, hours: int = 24):
     for s in SITES:
         its = await _items(zbx, s["hosts"][0], [KEY_ISP_ACTIVE, KEY_ISP1_UTIL, KEY_ISP2_UTIL])
         act = await _hist(zbx, its.get(KEY_ISP_ACTIVE), since)
+        # запасные хосты (тот же роутер через другой адрес) — заполняют дырки, когда основной путь молчит
+        for extra in s["hosts"][1:]:
+            ex = await _items(zbx, extra, [KEY_ISP_ACTIVE])
+            act = _merge(act, await _hist(zbx, ex.get(KEY_ISP_ACTIVE), since))
         u1 = await _hist(zbx, its.get(KEY_ISP1_UTIL), since)
         u2 = await _hist(zbx, its.get(KEY_ISP2_UTIL), since)
         on2 = _time_on(act, 2.0, until)
+        unk = _time_on(act, 0.0, until)
+        nodata = _no_data(act, since, until)
         clocks += [t for t, _ in act + u1 + u2]
         for (t, v), nxt in zip(act, act[1:] + [(until, None)]):
             if v == 2.0:
@@ -99,19 +114,24 @@ async def build_report(zbx, tz, hours: int = 24):
         p1 = max((v for _, v in u1), default=None)
         p2 = max((v for _, v in u2), default=None)
         line = f"<b>{html.escape(s['title'])}</b>: "
-        if not (act or u1 or u2):
-            line += "нет данных"
+        if not act:
+            line += "нет данных о провайдере"
         else:
-            line += f"на резерве ISP2 {fmt_dur(on2)}" if on2 >= 300 else "всё время на ISP1"
+            parts = [f"на резерве ISP2 {fmt_dur(on2)}" if on2 >= 300 else ("всё время на ISP1" if unk < 300 and nodata < 600 else "на ISP1")]
+            if unk >= 300:
+                parts.append(f"непонятно {fmt_dur(unk)}")
+            if nodata >= 600:
+                parts.append(f"нет данных {fmt_dur(nodata)}")
+            line += ", ".join(parts)
         if p1 is not None:
             line += f"; пик загрузки ISP1 {p1:.0f}%"
         if p2 is not None:
             line += f", ISP2 {p2:.0f}%"
         site_lines.append(line)
         if on2 >= 300:
-            issues.append(f"{s['title']} сидел на резерве {fmt_dur(on2)}")
+            issues.append(f"{html.escape(s['title'])} сидел на резерве {fmt_dur(on2)}")
         if p1 is not None and p1 >= 95:
-            issues.append(f"{s['title']}: ISP1 упирался в тариф ({p1:.0f}%)")
+            issues.append(f"{html.escape(s['title'])}: ISP1 упирался в тариф ({p1:.0f}%)")
         chart.append((s["title"], u1, u2))
 
     # --- интернет и телефония, по каждой площадке ---
@@ -154,7 +174,7 @@ async def build_report(zbx, tz, hours: int = 24):
         down = _time_on(up, 0.0, until) if up else 0
         if down >= 120:
             parts.append(f"не отвечал {fmt_dur(down)}")
-            issues.append(f"{f['label']} не отвечал {fmt_dur(down)}")
+            issues.append(f"{html.escape(f['label'])} не отвечал {fmt_dur(down)}")
         peer_lines.append(f"• {html.escape(f['label'])}: " + ("; ".join(parts) if parts else "нет данных"))
     first = min(clocks) if clocks else None
     data_days = {datetime.fromtimestamp(t, tz).date() for t in clocks}
@@ -168,7 +188,7 @@ async def build_report(zbx, tz, hours: int = 24):
     if first is None and not rows:
         verdict = "🤷 Данных за этот период нет"
     elif big:
-        verdict = f"😬 {word} не очень: " + "; ".join(dict.fromkeys(r["name"] for r in big[:3]))
+        verdict = f"😬 {word} не очень: " + "; ".join(dict.fromkeys(html.escape(r["name"]) for r in big[:3]))
     elif issues:
         verdict = "🤏 В целом норм, но: " + "; ".join(issues)
     elif rows:
@@ -190,7 +210,6 @@ async def build_report(zbx, tz, hours: int = 24):
         d0 = datetime.fromtimestamp(since, tz).date()
         d1 = datetime.fromtimestamp(until, tz).date()
         d = d0
-        from datetime import timedelta
         while d <= d1:
             cnt = [r for r in rows if datetime.fromtimestamp(r["start"], tz).date() == d]
             big_d = sum(1 for r in cnt if r["sev"] >= 4)
@@ -199,7 +218,7 @@ async def build_report(zbx, tz, hours: int = 24):
             if cnt:
                 parts.append(f"алертов {len(cnt)}" + (f" (серьёзных {big_d})" if big_d else ""))
             for k, v in res.items():
-                parts.append(f"{k} на резерве {fmt_dur(v)}")
+                parts.append(f"{html.escape(k)} на резерве {fmt_dur(v)}")
             if d not in data_days and not cnt:
                 text.append(f"⚪ {WD[d.weekday()]} {d:%d.%m}: нет данных")
             else:
@@ -211,8 +230,51 @@ async def build_report(zbx, tz, hours: int = 24):
         text += ["", peers.title()] + peer_lines
     text += ["", f"🚨 Алертов за период: {len(rows)}"]
     text += problems_text
-    png = _chart(chart, tz, hours)
-    return "\n".join(text)[:1020], png, "\n".join(text)
+    png = await asyncio.to_thread(_chart, chart, tz, hours)  # matplotlib не держит бота
+    full = "\n".join(text)
+    return cut_lines(full, 1020), png, full
+
+
+def cut_lines(text: str, limit: int) -> str:
+    """Обрезает по целым строкам, чтобы не разрезать HTML-тег."""
+    if len(text) <= limit:
+        return text
+    out, size = [], 0
+    for line in text.split("\n"):
+        if size + len(line) + 1 > limit - 2:
+            break
+        out.append(line)
+        size += len(line) + 1
+    return "\n".join(out + ["…"])
+
+
+def _merge(a: list[tuple[int, float]], b: list[tuple[int, float]]) -> list[tuple[int, float]]:
+    """Объединяет две истории одного показателя: точки b добавляются только туда, где у a дырка (> 3 мин)."""
+    if not b:
+        return a
+    if not a:
+        return b
+    out = list(a)
+    times = [t for t, _ in a]
+    import bisect
+    for t, v in b:
+        i = bisect.bisect_left(times, t)
+        near = [abs(times[j] - t) for j in (i - 1, i) if 0 <= j < len(times)]
+        if not near or min(near) > 180:
+            out.append((t, v))
+    return sorted(out)
+
+
+def _no_data(values: list[tuple[int, float]], since: int, until: int, gap: int = 600) -> int:
+    """Сколько секунд за период не было данных (дырки длиннее gap, плюс начало и конец)."""
+    if not values:
+        return until - since
+    total, prev = 0, since
+    for t, _ in values + [(until, None)]:
+        if t - prev > gap:
+            total += t - prev
+        prev = t
+    return total
 
 
 HOURLY_AFTER_H = 48  # отчёты длиннее 48 ч рисуем по часам (среднее + пик), короче — поминутно

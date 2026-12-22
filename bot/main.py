@@ -22,12 +22,12 @@ from aiogram.types import (BufferedInputFile, CallbackQuery,
 from aiohttp import web
 
 from config import (ALLOWED, BOT_TOKEN, BOT_ZBX_USER, CHAT_ID, DB_PATH,
-                    KEY_ISP1_UTIL, KEY_ISP2_UTIL, KEY_ISP_ACTIVE, MORNING_HOUR,
+                    KEY_ISP1_UTIL, KEY_ISP2_UTIL, KEY_ISP_ACTIVE, KEY_ISP_STATE, MORNING_HOUR, STATE_TEXT,
                     NETS, PING_LABEL, REPORT_DAYS,
                     REPORT_HOURS, REPORT_TIME, SITES, TZ, VOIP_LABEL,
                     VOIP_TOTAL, WEBHOOK_SECRET, ZBX_TOKEN, ZBX_URL, missing)
 import peers
-from report import build_report
+from report import build_report, cut_lines
 from storage import Storage
 from zbx import Zabbix, ZabbixError
 
@@ -84,7 +84,7 @@ def render(data: dict) -> str:
         lines = ["…"] + lines[-MAX_LINES:]
     if lines:
         text += "\n\n" + "\n".join(lines)
-    return text[:4000]
+    return cut_lines(text, 4000)
 
 
 _locks: dict[str, asyncio.Lock] = {}
@@ -393,11 +393,6 @@ async def on_graph(cb: CallbackQuery):
 
 
 async def make_graph(eventid: str) -> bytes | None:
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.dates as mdates
-    import matplotlib.pyplot as plt
-
     ev = await zbx.call("event.get", {"eventids": eventid, "output": ["objectid"]})
     if not ev:
         return None
@@ -407,13 +402,25 @@ async def make_graph(eventid: str) -> bytes | None:
     if not items:
         return None
     since = int(time.time()) - 3 * 3600
-    fig, axes = plt.subplots(len(items), 1, figsize=(9, 2.6 * len(items)), squeeze=False)
-    for ax, it in zip(axes[:, 0], items):
+    series = []
+    for it in items:
         hist = await zbx.call("history.get", {"history": int(it["value_type"]), "itemids": it["itemid"],
                                                "time_from": since, "sortfield": "clock", "sortorder": "ASC",
                                                "output": ["clock", "value"]})
-        xs = [datetime.fromtimestamp(int(h["clock"]), TZ) for h in hist]
-        ys = [float(h["value"]) for h in hist]
+        series.append((it, [(int(h["clock"]), float(h["value"])) for h in hist]))
+    return await asyncio.to_thread(_draw_graph, series)  # рисование не держит вебхук и кнопки
+
+
+def _draw_graph(series) -> bytes:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.dates as mdates
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(len(series), 1, figsize=(9, 2.6 * len(series)), squeeze=False)
+    for ax, (it, pts) in zip(axes[:, 0], series):
+        xs = [datetime.fromtimestamp(t, TZ) for t, _ in pts]
+        ys = [v for _, v in pts]
         unit = it["units"]
         if unit == "bps":
             ys, unit = [y / 1e6 for y in ys], "Мбит/с"
@@ -452,7 +459,8 @@ async def cmd_status(m: Message):
         return
     try:
         hosts = [h for s in SITES for h in s["hosts"]]
-        v = await last_values(hosts, [KEY_ISP_ACTIVE, KEY_ISP1_UTIL, KEY_ISP2_UTIL]) if hosts else {}
+        keys = [KEY_ISP_ACTIVE, KEY_ISP1_UTIL, KEY_ISP2_UTIL] + ([KEY_ISP_STATE] if KEY_ISP_STATE else [])
+        v = await last_values(hosts, keys) if hosts else {}
         lines = [f"📡 <b>Сейчас, {now_hm()}</b>"]
         for s in SITES:
             active = None
@@ -464,7 +472,12 @@ async def cmd_status(m: Message):
             main = s["hosts"][0]
             u1, u2 = v.get((main, KEY_ISP1_UTIL)), v.get((main, KEY_ISP2_UTIL))
             act = {"1": "ISP1 (основной)", "2": "⚠️ ISP2 (резерв)",
-                   "0": "❔ не удалось определить по маршруту"}.get(active, "нет данных")
+                   "0": "❔ не удалось определить"}.get(active, "нет данных")
+            for h in s["hosts"]:  # если есть код состояния — показываем с причиной
+                st = v.get((h, KEY_ISP_STATE)) if KEY_ISP_STATE else None
+                if fresh(st) and st["lastvalue"] in STATE_TEXT:
+                    act = STATE_TEXT[st["lastvalue"]]
+                    break
             load = ""
             if fresh(u1) and fresh(u2):
                 load = f"\n   загрузка: ISP1 {float(u1['lastvalue']):.0f}%, ISP2 {float(u2['lastvalue']):.0f}% от тарифа"
@@ -519,14 +532,19 @@ async def cmd_problems(m: Message):
     await m.answer("\n".join(out))
 
 
+_report_lock = asyncio.Lock()
+LAST_REPORT_FILE = os.path.join(os.path.dirname(DB_PATH) or ".", "last_report")
+
+
 async def send_report(chat_id: int, hours: int = 0):
-    caption, png, full = await build_report(zbx, TZ, hours or REPORT_HOURS)
-    if png and len(full) <= 1020:
-        await bot.send_photo(chat_id, BufferedInputFile(png, "report.png"), caption=full)
-    else:
-        await bot.send_message(chat_id, full[:4000])
-        if png:
-            await bot.send_photo(chat_id, BufferedInputFile(png, "report.png"))
+    async with _report_lock:  # два /report подряд не собираются параллельно
+        caption, png, full = await build_report(zbx, TZ, hours or REPORT_HOURS)
+        if png and len(full) <= 1020:
+            await tg(bot.send_photo, chat_id, BufferedInputFile(png, "report.png"), caption=full)
+        else:
+            await tg(bot.send_message, chat_id, cut_lines(full, 4000))
+            if png:
+                await tg(bot.send_photo, chat_id, BufferedInputFile(png, "report.png"))
 
 
 @router.message(Command("report"))
@@ -536,6 +554,9 @@ async def cmd_report(m: Message):
     # «/report 1», «/report@bot 1», «/report 1@bot» — убираем упоминание бота где угодно
     arg = re.sub(r"@\w+", " ", m.text or "").split()[1:]
     hours = int(arg[0]) * 24 if arg and arg[0].isdigit() else 0  # /report 1 = за сутки
+    if _report_lock.locked():
+        await m.answer("Уже собираю отчёт, подожди минуту")
+        return
     try:
         await send_report(m.chat.id, hours)
     except Exception as e:
@@ -554,6 +575,29 @@ async def report_loop():
     if not days:
         log.error("REPORT_DAYS=%r: не понял дни недели, отчёт выключен", REPORT_DAYS)
         return
+    def last_sent() -> float:
+        try:
+            with open(LAST_REPORT_FILE) as f:
+                return float(f.read().strip() or 0)
+        except (OSError, ValueError):
+            return 0.0
+
+    async def run():
+        try:
+            await send_report(CHAT_ID)
+            with open(LAST_REPORT_FILE, "w") as f:
+                f.write(str(time.time()))
+        except Exception:
+            log.exception("scheduled report")
+
+    # бот перезапускался как раз во время отчёта — дошлём, если с плановой отправки прошло меньше 6 часов
+    now = datetime.now(TZ)
+    prev = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    while prev > now or prev.weekday() not in days:
+        prev -= timedelta(days=1)
+    if (now - prev).total_seconds() < 6 * 3600 and last_sent() < prev.timestamp():
+        log.info("отчёт за %s не был отправлен, отправляю сейчас", prev)
+        await run()
     while True:
         now = datetime.now(TZ)
         nxt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
@@ -561,10 +605,7 @@ async def report_loop():
             nxt += timedelta(days=1)
         log.info("следующий отчёт: %s", nxt)
         await asyncio.sleep((nxt - now).total_seconds())
-        try:
-            await send_report(CHAT_ID)
-        except Exception:
-            log.exception("daily report")
+        await run()
 
 
 @router.message(Command("id"))

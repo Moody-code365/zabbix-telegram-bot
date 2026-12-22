@@ -138,3 +138,102 @@ class Helpers(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReportHelpers(unittest.TestCase):
+    def test_merge_fills_gaps_only(self):
+        a = [(0, 1.0), (60, 1.0), (3600, 1.0)]
+        b = [(30, 2.0), (1800, 2.0)]
+        m = report._merge(a, b)
+        self.assertIn((1800, 2.0), m)        # дырка у основного — взяли запасной
+        self.assertNotIn((30, 2.0), m)       # рядом есть точка основного — не берём
+
+    def test_no_data(self):
+        self.assertEqual(report._no_data([], 0, 3600), 3600)
+        self.assertEqual(report._no_data([(0, 1), (60, 1), (3000, 1)], 0, 3060), 3000 - 60)
+
+    def test_cut_lines_keeps_tags_whole(self):
+        text = "\n".join(f"<b>строка {i}</b>" for i in range(500))
+        cut = report.cut_lines(text, 1020)
+        self.assertLessEqual(len(cut), 1020)
+        self.assertEqual(cut.count("<b>"), cut.count("</b>"))
+
+
+class ReportBuild(unittest.IsolatedAsyncioTestCase):
+    async def test_escaping_older_events_and_unknown(self):
+        now = int(time.time())
+
+        async def zcall(method, params):
+            if method == "event.get" and "eventids" in params:
+                return [{"eventid": "91", "clock": str(now - 600)}]
+            if method == "event.get" and params.get("time_till"):
+                # началась до периода и закрылась внутри
+                return [{"eventid": "90", "name": "Старое <падение>", "severity": "4",
+                         "clock": str(now - 30 * 3600), "r_eventid": "91"}]
+            if method == "event.get":
+                return [{"eventid": "5", "name": "Порт <ether1> & ко", "severity": "3",
+                         "clock": str(now - 3600), "r_eventid": "0"}]
+            if method == "host.get":
+                return [{"hostid": h, "host": h} for h in params["filter"]["host"]]
+            if method == "item.get":
+                if "search" in params:
+                    return []
+                return [{"itemid": k, "key_": k, "value_type": "0"} for k in params["filter"]["key_"]]
+            if method == "history.get":
+                if params["itemids"] == "isp.active":
+                    # первые 2 часа нет данных, потом час «непонятно», дальше ISP1
+                    return [{"clock": str(now - 20 * 3600 + i * 60), "value": "0" if i < 60 else "1"}
+                            for i in range(20 * 60)]
+                return []
+            return []
+
+        class Z:
+            call = staticmethod(zcall)
+
+        cap, png, full = await report.build_report(Z(), main.TZ, 24)
+        self.assertIn("Порт &lt;ether1&gt; &amp; ко", full)
+        self.assertIn("Старое &lt;падение&gt;", full)
+        self.assertIn("с начала периода", full)
+        self.assertIn("непонятно 1 ч", full)
+        self.assertIn("нет данных", full)
+        self.assertNotIn("всё время на ISP1", full)
+
+
+class ZabbixClient(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from aiohttp import web
+        import zbx as zmod
+        self.zmod = zmod
+        self.calls = 0
+
+        async def handler(request):
+            self.calls += 1
+            mode = request.query.get("mode")
+            if mode == "html":
+                return web.Response(text="<html>nginx</html>")
+            if mode == "flaky" and self.calls == 1:
+                return web.Response(status=502, text="bad gateway")
+            return web.json_response({"jsonrpc": "2.0", "result": ["ok"], "id": 1})
+
+        app = web.Application()
+        app.router.add_post("/api", handler)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        self.port = site._server.sockets[0].getsockname()[1]
+
+    async def asyncTearDown(self):
+        await self.runner.cleanup()
+
+    async def test_retry_on_5xx(self):
+        z = self.zmod.Zabbix(f"http://127.0.0.1:{self.port}/api?mode=flaky", "t")
+        self.assertEqual(await z.call("x", {}), ["ok"])
+        self.assertEqual(self.calls, 2)
+        await z.close()
+
+    async def test_not_json(self):
+        z = self.zmod.Zabbix(f"http://127.0.0.1:{self.port}/api?mode=html", "t")
+        with self.assertRaises(self.zmod.ZabbixError):
+            await z.call("x", {})
+        await z.close()

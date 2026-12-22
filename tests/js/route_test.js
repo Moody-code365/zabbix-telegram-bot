@@ -1,0 +1,12 @@
+const fs=require('fs'); let src=fs.readFileSync(process.argv[2],'utf8').replace("'{$ISP1.IFINDEX}'","'2'").replace("'{$ISP2.IFINDEX}'","'3'");
+const f=new Function('value',src);
+const base = l=>l.join('\n');
+const addr=['.1.3.6.1.2.1.4.20.1.2.203.0.113.10 = INTEGER: 2','.1.3.6.1.2.1.4.20.1.3.203.0.113.10 = IpAddress: 255.255.255.0','.1.3.6.1.2.1.4.20.1.2.198.51.100.20 = INTEGER: 3','.1.3.6.1.2.1.4.20.1.3.198.51.100.20 = IpAddress: 255.255.255.248','.1.3.6.1.2.1.4.20.1.2.192.0.2.1 = INTEGER: 12','.1.3.6.1.2.1.4.20.1.3.192.0.2.1 = IpAddress: 255.255.255.0'];
+const r=(gw,m)=>[`.1.3.6.1.2.1.4.24.4.1.11.0.0.0.0.0.0.0.0.0.${gw} = INTEGER: ${m}`,`.1.3.6.1.2.1.4.24.4.1.16.0.0.0.0.0.0.0.0.0.${gw} = INTEGER: 1`];
+const chk=(n,v,w)=>{console.log((v===w?'OK ':'FAIL ')+n+' -> '+v); if(v!==w) process.exitCode=1;};
+chk('normal',f(base([...addr,...r('203.0.113.1',6),...r('198.51.100.17',7)])),1);
+chk('isp1 gone',f(base([...addr,...r('198.51.100.17',7)])),2);
+chk('distance swapped',f(base([...addr,...r('203.0.113.1',8),...r('198.51.100.17',7)])),2);
+chk('unknown gw',f(base([...addr,...r('100.64.0.1',1),...r('203.0.113.1',6)])),0);
+chk('tie',f(base([...addr,...r('203.0.113.1',6),...r('198.51.100.17',6)])),0);
+chk('empty',f(''),0);

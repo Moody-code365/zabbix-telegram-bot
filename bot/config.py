@@ -1,10 +1,19 @@
 """Все настройки берутся из переменных окружения (.env). В коде нет ничего про конкретный офис."""
 import os
+import re
 from zoneinfo import ZoneInfo
 
 
 def _env(name: str, default: str = "") -> str:
     return os.environ.get(name, default).strip()
+
+
+def _int(name: str, default: int) -> int:
+    raw = _env(name, str(default)) or str(default)
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(f"{name}={raw!r} в .env: нужно целое число") from None
 
 
 def _sites(raw: str) -> list[dict]:
@@ -22,25 +31,42 @@ def _sites(raw: str) -> list[dict]:
 
 
 BOT_TOKEN = _env("BOT_TOKEN")
-CHAT_ID = int(_env("CHAT_ID", "0") or 0)
+CHAT_ID = _int("CHAT_ID", 0)
 ZBX_URL = _env("ZBX_URL")
 ZBX_TOKEN = _env("ZBX_TOKEN")
 WEBHOOK_SECRET = _env("WEBHOOK_SECRET")
-ALLOWED = {int(x) for x in _env("ALLOWED_USER_IDS").replace(" ", "").split(",") if x}
+try:
+    ALLOWED = {int(x) for x in _env("ALLOWED_USER_IDS").replace(" ", "").split(",") if x}
+except ValueError:
+    raise SystemExit("ALLOWED_USER_IDS в .env: нужны числа через запятую") from None
 TZ = ZoneInfo(_env("TZ", "UTC") or "UTC")
 DB_PATH = _env("DB_PATH", "/data/bot.db")
 BOT_ZBX_USER = _env("BOT_ZBX_USER", "telegram-bot")
-MORNING_HOUR = int(_env("MORNING_HOUR", "9"))
+MORNING_HOUR = _int("MORNING_HOUR", 9)
 
 REPORT_TIME = _env("REPORT_TIME", "02:00")           # пусто = отчёт выключен
+if REPORT_TIME and not re.fullmatch(r"\d{1,2}:\d{2}", REPORT_TIME):
+    raise SystemExit(f"REPORT_TIME={REPORT_TIME!r} в .env: нужно ЧЧ:ММ или пусто")
 REPORT_DAYS = _env("REPORT_DAYS", "fri").lower()     # mon..sun через запятую или daily
-REPORT_HOURS = int(_env("REPORT_HOURS", "168"))      # 168 = неделя
+REPORT_HOURS = _int("REPORT_HOURS", 168)      # 168 = неделя
 
 # Площадки и ключи элементов данных
 SITES = _sites(_env("SITES"))
 KEY_ISP_ACTIVE = _env("KEY_ISP_ACTIVE", "isp.active")   # 1 = ISP1, 2 = ISP2
 KEY_ISP1_UTIL = _env("KEY_ISP1_UTIL", "isp1.util")      # % от тарифа
 KEY_ISP2_UTIL = _env("KEY_ISP2_UTIL", "isp2.util")
+# Необязательно: код состояния с причиной (см. zabbix/isp-state.js). Пусто — не используется
+KEY_ISP_STATE = _env("KEY_ISP_STATE", "isp.state")
+STATE_TEXT = {
+    "1": "ISP1", "11": "ISP1, скорее всего (по маршруту; трафик низкий на обоих)",
+    "21": "ISP1 по трафику (маршрут не определён)", "31": "ISP1 (ISP2 недоступен)",
+    "2": "⚠️ ISP2 (по маршруту)", "12": "⚠️ ISP2 по трафику (в таблице маршрутов ISP1)",
+    "22": "⚠️ ISP2 по трафику (маршрут не определён)", "32": "⚠️ ISP2 (ISP1 недоступен)",
+    "0": "❔ непонятно: трафик низкий на обоих, маршрут не определён",
+    "8": "❔ непонятно: маршрут не определён, трафика мало",
+    "9": "❔ непонятно: трафик идёт по обоим и спорит с маршрутом",
+    "40": "❔ непонятно: оба провайдера недоступны",
+}
 
 # Проверки интернета по площадкам (необязательно): см. _nets() ниже и .env.example
 PING_LABEL = _env("PING_LABEL", "Интернет")   # что пингуем, например Google
@@ -51,7 +77,7 @@ PEER_FROM = _env("PEER_FROM")          # откуда пингуем (где с�
 
 # Телефония / любой сервис из нескольких узлов (необязательно)
 VOIP_LABEL = _env("VOIP_LABEL", "Телефония")
-VOIP_TOTAL = int(_env("VOIP_TOTAL", "0") or 0)
+VOIP_TOTAL = _int("VOIP_TOTAL", 0)
 
 
 def _nets() -> list[dict]:
