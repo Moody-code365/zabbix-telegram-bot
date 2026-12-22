@@ -266,10 +266,11 @@ def _merge(a: list[tuple[int, float]], b: list[tuple[int, float]]) -> list[tuple
 
 
 def _no_data(values: list[tuple[int, float]], since: int, until: int, gap: int = 600) -> int:
-    """Сколько секунд за период не было данных (дырки длиннее gap, плюс начало и конец)."""
+    """Сколько секунд не было данных: дырки длиннее gap после первых данных и хвост до конца периода.
+    Время до начала мониторинга не считаем — про него говорит шапка отчёта."""
     if not values:
         return until - since
-    total, prev = 0, since
+    total, prev = 0, values[0][0]
     for t, _ in values + [(until, None)]:
         if t - prev > gap:
             total += t - prev

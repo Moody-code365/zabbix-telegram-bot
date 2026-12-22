@@ -151,6 +151,8 @@ class ReportHelpers(unittest.TestCase):
     def test_no_data(self):
         self.assertEqual(report._no_data([], 0, 3600), 3600)
         self.assertEqual(report._no_data([(0, 1), (60, 1), (3000, 1)], 0, 3060), 3000 - 60)
+        # мониторинг начался позже периода — время до первых данных не считается
+        self.assertEqual(report._no_data([(5000, 1), (5060, 1)], 0, 5100), 0)
 
     def test_cut_lines_keeps_tags_whole(self):
         text = "\n".join(f"<b>строка {i}</b>" for i in range(500))
@@ -195,7 +197,7 @@ class ReportBuild(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Старое &lt;падение&gt;", full)
         self.assertIn("с начала периода", full)
         self.assertIn("непонятно 1 ч", full)
-        self.assertIn("нет данных", full)
+        self.assertNotIn("нет данных 4 ч", full)  # 4 ч до начала мониторинга — только в шапке
         self.assertNotIn("всё время на ISP1", full)
 
 
