@@ -45,8 +45,8 @@ BOT_ZBX_USER = _env("BOT_ZBX_USER", "telegram-bot")
 MORNING_HOUR = _int("MORNING_HOUR", 9)
 
 REPORT_TIME = _env("REPORT_TIME", "02:00")           # пусто = отчёт выключен
-if REPORT_TIME and not re.fullmatch(r"\d{1,2}:\d{2}", REPORT_TIME):
-    raise SystemExit(f"REPORT_TIME={REPORT_TIME!r} в .env: нужно ЧЧ:ММ или пусто")
+if REPORT_TIME and not re.fullmatch(r"([01]?\d|2[0-3]):[0-5]\d", REPORT_TIME):
+    raise SystemExit(f"REPORT_TIME={REPORT_TIME!r} в .env: нужно время от 00:00 до 23:59 или пусто")
 REPORT_DAYS = _env("REPORT_DAYS", "fri").lower()     # mon..sun через запятую или daily
 REPORT_HOURS = _int("REPORT_HOURS", 168)      # 168 = неделя
 

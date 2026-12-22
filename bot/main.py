@@ -15,7 +15,7 @@ from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import (BufferedInputFile, CallbackQuery,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
@@ -133,14 +133,19 @@ def mute_keyboard(eventid: str) -> InlineKeyboardMarkup:
     ])
 
 
-async def refresh(eventid: str, rec: dict, markup="auto"):
+async def refresh(eventid: str, rec: dict, markup="auto", strict: bool = False):
+    """strict=True — сбой связи с Telegram пробрасываем наружу, чтобы Zabbix повторил отправку."""
     data = rec["data"]
     kb = keyboard(eventid, data) if markup == "auto" else markup
     try:
         await tg(bot.edit_message_text, render(data), chat_id=rec["chat_id"],
                  message_id=rec["message_id"], reply_markup=kb)
-    except Exception as e:  # «message is not modified» и т.п.
+    except TelegramBadRequest as e:  # «message is not modified», сообщение удалено и т.п.
         log.info("edit skipped: %s", e)
+    except Exception as e:
+        if strict:
+            raise
+        log.warning("edit failed: %s", e)
 
 
 async def zbx_ack(eventid: str, action: int, message: str, **extra):
@@ -148,8 +153,8 @@ async def zbx_ack(eventid: str, action: int, message: str, **extra):
     try:
         return await zbx.call("event.acknowledge", params)
     except ZabbixError as e:
-        # уже подтверждено или уже закрыто — пишем хотя бы комментарий
-        if action & 2 and "acknowledg" in str(e).lower():
+        # уже подтверждено — пишем хотя бы комментарий; любой другой отказ показываем человеку
+        if action & 2 and "already acknowledged" in str(e).lower():
             params["action"] = action & ~2
             return await zbx.call("event.acknowledge", params)
         raise
@@ -196,7 +201,10 @@ async def _process_alert(p: dict, eventid: str):
         if rec["data"].get("lines") and rec["data"]["lines"][-1] == line:
             return  # Zabbix повторил ту же отправку
         rec["data"].setdefault("lines", []).append(line)
-        if "acknowledged" in clean(p.get("event_update_action")).lower():
+        action = clean(p.get("event_update_action")).lower()
+        if re.search(r"\bunacknowledged\b", action):
+            rec["data"]["acked"] = False  # подтверждение сняли — кнопка и напоминание снова нужны
+        elif re.search(r"\backnowledged\b", action):
             rec["data"]["acked"] = True
         await db.save(eventid, rec["chat_id"], rec["message_id"], rec["data"], int(time.time()))
         await refresh(eventid, rec)
@@ -204,27 +212,36 @@ async def _process_alert(p: dict, eventid: str):
 
     # 2) Проблема решена
     if value == "0":
-        if rec and rec["data"].get("resolved"):
+        if rec and rec["data"].get("recovery_sent"):
             return  # повтор той же отправки от Zabbix
         if rec:
             d = rec["data"]
-            d["resolved"] = True
-            d["head"] = "✅ " + d["head"].split(" ", 1)[-1]
             dur = zbx_dur(clean(p.get("duration")))
-            d.setdefault("lines", []).append(
-                f"✅ Решено в {esc(p.get('recovery_time')) or now_hm()}" + (f", длилось {html.escape(dur)}" if dur else ""))
-            await db.save(eventid, rec["chat_id"], rec["message_id"], d, int(time.time()))
-            await refresh(eventid, rec)
+            if not d.get("resolved"):
+                d["resolved"] = True
+                d["head"] = "✅ " + d["head"].split(" ", 1)[-1]
+                d.setdefault("lines", []).append(
+                    f"✅ Решено в {esc(p.get('recovery_time')) or now_hm()}" + (f", длилось {html.escape(dur)}" if dur else ""))
+                await db.save(eventid, rec["chat_id"], rec["message_id"], d, int(time.time()))
+            # Telegram недоступен — здесь будет ошибка, Zabbix повторит, и мы дошлём оставшееся
+            await refresh(eventid, rec, strict=True)
             # текст «решено» можно задать тегом триггера recovery_text (например «Вернулись на ISP1»)
             title = esc(p.get("recovery_text")) or f"Решено: {esc(p.get('event_name'))}"
             await tg(bot.send_message, rec["chat_id"], f"✅ <b>{title}</b>"
                      + (f"\nДлилось: {html.escape(dur)}" if dur else ""),
                      reply_to_message_id=rec["message_id"])
+            d["recovery_sent"] = True
+            await db.save(eventid, rec["chat_id"], rec["message_id"], d, int(time.time()))
         else:
             # сообщение «постфактум» (например, офис был без интернета) или старое событие
             subject = esc(p.get("subject")) or esc(p.get("event_name"))
             body = esc(p.get("message"))
-            await tg(bot.send_message, CHAT_ID, f"✅ <b>{subject}</b>\n{body}".strip())
+            text = f"✅ <b>{subject}</b>\n{body}".strip()
+            msg = await tg(bot.send_message, CHAT_ID, text)
+            if eventid:
+                # запоминаем: если сам алерт дойдёт позже, не показываем его как открытый
+                await db.save(eventid, CHAT_ID, msg.message_id,
+                              {"head": text, "lines": [], "resolved": True, "recovery_sent": True}, int(time.time()))
         return
 
     # 3) Напоминание (шаг 2 действия: через 30 мин никто не принял)
@@ -535,6 +552,7 @@ async def cmd_problems(m: Message):
 
 
 _report_lock = asyncio.Lock()
+REPORT_RETRY_DELAYS = (300, 900, 1800, 3600, 3600, 3600, 3600)  # не ушёл — повторяем, всего около 5 часов
 LAST_REPORT_FILE = os.path.join(os.path.dirname(DB_PATH) or ".", "last_report")
 
 
@@ -585,12 +603,22 @@ async def report_loop():
             return 0.0
 
     async def run():
+        for delay in (*REPORT_RETRY_DELAYS, None):
+            try:
+                await send_report(CHAT_ID)
+                break
+            except Exception:
+                log.exception("scheduled report")
+            if delay is None:
+                log.error("отчёт так и не отправился, следующий — по расписанию")
+                return
+            log.info("повторю отчёт через %s мин", delay // 60)
+            await asyncio.sleep(delay)
         try:
-            await send_report(CHAT_ID)
             with open(LAST_REPORT_FILE, "w") as f:
                 f.write(str(time.time()))
-        except Exception:
-            log.exception("scheduled report")
+        except OSError:
+            log.exception("last_report")
 
     # бот перезапускался как раз во время отчёта — дошлём, если с плановой отправки прошло меньше 6 часов
     now = datetime.now(TZ)
