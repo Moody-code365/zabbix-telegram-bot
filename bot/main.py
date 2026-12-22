@@ -15,6 +15,7 @@ from datetime import datetime, timedelta
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command
 from aiogram.types import (BufferedInputFile, CallbackQuery,
                            InlineKeyboardButton, InlineKeyboardMarkup, Message)
@@ -73,11 +74,39 @@ def allowed(user_id: int) -> bool:
     return not ALLOWED or user_id in ALLOWED
 
 
+MAX_LINES = 12  # сколько последних строк истории держим под алертом
+
+
 def render(data: dict) -> str:
     text = data["head"]
-    if data.get("lines"):
-        text += "\n\n" + "\n".join(data["lines"])
+    lines = data.get("lines") or []
+    if len(lines) > MAX_LINES:
+        lines = ["…"] + lines[-MAX_LINES:]
+    if lines:
+        text += "\n\n" + "\n".join(lines)
     return text[:4000]
+
+
+_locks: dict[str, asyncio.Lock] = {}
+
+
+def event_lock(eventid: str) -> asyncio.Lock:
+    """Один замок на событие: вебхук и кнопки не перетирают друг другу запись в базе."""
+    if len(_locks) > 2000:
+        for k in [k for k, v in _locks.items() if not v.locked()][:1000]:
+            _locks.pop(k, None)
+    return _locks.setdefault(str(eventid), asyncio.Lock())
+
+
+async def tg(fn, *args, **kwargs):
+    """Вызов Telegram с повтором, если Telegram просит подождать (flood control)."""
+    for attempt in range(3):
+        try:
+            return await fn(*args, **kwargs)
+        except TelegramRetryAfter as e:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(e.retry_after + 1)
 
 
 def keyboard(eventid: str, data: dict) -> InlineKeyboardMarkup | None:
@@ -106,8 +135,8 @@ async def refresh(eventid: str, rec: dict, markup="auto"):
     data = rec["data"]
     kb = keyboard(eventid, data) if markup == "auto" else markup
     try:
-        await bot.edit_message_text(render(data), chat_id=rec["chat_id"],
-                                    message_id=rec["message_id"], reply_markup=kb)
+        await tg(bot.edit_message_text, render(data), chat_id=rec["chat_id"],
+                 message_id=rec["message_id"], reply_markup=kb)
     except Exception as e:  # «message is not modified» и т.п.
         log.info("edit skipped: %s", e)
 
@@ -142,6 +171,13 @@ async def handle_zabbix(request: web.Request) -> web.Response:
 
 async def process_alert(p: dict):
     eventid = clean(p.get("event_id"))
+    if not eventid:
+        return await _process_alert(p, eventid)
+    async with event_lock(eventid):
+        return await _process_alert(p, eventid)
+
+
+async def _process_alert(p: dict, eventid: str):
     value = clean(p.get("event_value"))           # 1 — проблема, 0 — решено
     is_update = clean(p.get("event_update_status")) == "1"
     rec = await db.get(eventid) if eventid else None
@@ -155,6 +191,8 @@ async def process_alert(p: dict):
         msg = clean(p.get("event_update_message"))
         if msg:
             line += f" — {html.escape(msg)}"
+        if rec["data"].get("lines") and rec["data"]["lines"][-1] == line:
+            return  # Zabbix повторил ту же отправку
         rec["data"].setdefault("lines", []).append(line)
         if "acknowledged" in clean(p.get("event_update_action")).lower():
             rec["data"]["acked"] = True
@@ -164,6 +202,8 @@ async def process_alert(p: dict):
 
     # 2) Проблема решена
     if value == "0":
+        if rec and rec["data"].get("resolved"):
+            return  # повтор той же отправки от Zabbix
         if rec:
             d = rec["data"]
             d["resolved"] = True
@@ -173,14 +213,16 @@ async def process_alert(p: dict):
                 f"✅ Решено в {esc(p.get('recovery_time')) or now_hm()}" + (f", длилось {html.escape(dur)}" if dur else ""))
             await db.save(eventid, rec["chat_id"], rec["message_id"], d, int(time.time()))
             await refresh(eventid, rec)
-            await bot.send_message(rec["chat_id"], f"✅ Решено: <b>{esc(p.get('event_name'))}</b>"
-                                   + (f"\nДлилось: {html.escape(dur)}" if dur else ""),
-                                   reply_to_message_id=rec["message_id"])
+            # текст «решено» можно задать тегом триггера recovery_text (например «Вернулись на ISP1»)
+            title = esc(p.get("recovery_text")) or f"Решено: {esc(p.get('event_name'))}"
+            await tg(bot.send_message, rec["chat_id"], f"✅ <b>{title}</b>"
+                     + (f"\nДлилось: {html.escape(dur)}" if dur else ""),
+                     reply_to_message_id=rec["message_id"])
         else:
             # сообщение «постфактум» (например, офис был без интернета) или старое событие
             subject = esc(p.get("subject")) or esc(p.get("event_name"))
             body = esc(p.get("message"))
-            await bot.send_message(CHAT_ID, f"✅ <b>{subject}</b>\n{body}".strip())
+            await tg(bot.send_message, CHAT_ID, f"✅ <b>{subject}</b>\n{body}".strip())
         return
 
     # 3) Напоминание (шаг 2 действия: через 30 мин никто не принял)
@@ -189,9 +231,12 @@ async def process_alert(p: dict):
             return  # повтор той же отправки от Zabbix
         if rec["data"].get("acked") or rec["data"].get("resolved"):
             return
-        age = clean(p.get("event_age"))
-        await bot.send_message(rec["chat_id"], f"⏰ Никто не принял уже {html.escape(age) or '30 минут'}",
-                               reply_to_message_id=rec["message_id"])
+        age = html.escape(clean(p.get("event_age")))
+        if rec["data"].get("muted_until") and time.time() >= rec["data"]["muted_until"] - 60:
+            text = "🔕 Заглушка закончилась, проблема ещё есть" + (f" (длится {age})" if age else "")
+        else:
+            text = f"⏰ Никто не принял уже {age or '30 минут'}"
+        await tg(bot.send_message, rec["chat_id"], text, reply_to_message_id=rec["message_id"])
         return
 
     # 4) Новая проблема
@@ -222,7 +267,7 @@ async def process_alert(p: dict):
     data = {"head": head, "lines": [], "acked": False, "resolved": False,
             "manual_close": manual_close, "sent": time.time(), "name": name}
     chat = CHAT_ID
-    msg = await bot.send_message(chat, render(data), reply_markup=keyboard(eventid, data))
+    msg = await tg(bot.send_message, chat, render(data), reply_markup=keyboard(eventid, data))
     if eventid:
         await db.save(eventid, chat, msg.message_id, data, int(time.time()))
 
@@ -241,21 +286,22 @@ async def load(cb: CallbackQuery, eventid: str):
 @router.callback_query(F.data.startswith("ack:"))
 async def on_ack(cb: CallbackQuery):
     eventid = cb.data.split(":")[1]
-    rec = await load(cb, eventid)
-    if not rec:
-        return
-    name = who(cb)
-    try:
-        await zbx_ack(eventid, 2 | 4, f"Принял в Telegram: {name}")
-    except Exception as e:
-        log.exception("ack")
-        await cb.answer(f"Zabbix не принял: {str(e)[:150]}", show_alert=True)
-        return
-    rec["data"]["acked"] = True
-    rec["data"]["lines"].append(f"👀 Принял: {html.escape(name)}, {now_hm()}")
-    await db.save(eventid, rec["chat_id"], rec["message_id"], rec["data"], int(time.time()))
-    await refresh(eventid, rec)
-    await cb.answer("Отметил в Zabbix")
+    async with event_lock(eventid):
+        rec = await load(cb, eventid)
+        if not rec:
+            return
+        name = who(cb)
+        try:
+            await zbx_ack(eventid, 2 | 4, f"Принял в Telegram: {name}")
+        except Exception as e:
+            log.exception("ack")
+            await cb.answer(f"Zabbix не принял: {str(e)[:150]}", show_alert=True)
+            return
+        rec["data"]["acked"] = True
+        rec["data"]["lines"].append(f"👀 Принял: {html.escape(name)}, {now_hm()}")
+        await db.save(eventid, rec["chat_id"], rec["message_id"], rec["data"], int(time.time()))
+        await refresh(eventid, rec)
+        await cb.answer("Отметил в Zabbix")
 
 
 @router.callback_query(F.data.startswith("mute:"))
@@ -278,50 +324,53 @@ async def on_back(cb: CallbackQuery):
 @router.callback_query(F.data.startswith("m:"))
 async def on_mute(cb: CallbackQuery):
     _, eventid, period = cb.data.split(":")
-    rec = await load(cb, eventid)
-    if not rec:
-        return
-    now = datetime.now(TZ)
-    if period == "1h":
-        until = now + timedelta(hours=1)
-    elif period == "4h":
-        until = now + timedelta(hours=4)
-    else:
-        until = now.replace(hour=MORNING_HOUR, minute=0, second=0, microsecond=0)
-        if until <= now:
-            until += timedelta(days=1)
-    name = who(cb)
-    try:
-        await zbx_ack(eventid, 32 | 4, f"Заглушил в Telegram до {until:%d.%m %H:%M}: {name}",
-                      suppress_until=int(until.timestamp()))
-    except Exception as e:
-        log.exception("mute")
-        await cb.answer(f"Zabbix не принял: {str(e)[:150]}", show_alert=True)
-        return
-    rec["data"]["lines"].append(f"🔕 Заглушено до {until:%H:%M}" + (" (утро)" if period == "am" else "")
-                                + f" — {html.escape(name)}")
-    await db.save(eventid, rec["chat_id"], rec["message_id"], rec["data"], int(time.time()))
-    await refresh(eventid, rec)
-    await cb.answer("Заглушил")
+    async with event_lock(eventid):
+        rec = await load(cb, eventid)
+        if not rec:
+            return
+        now = datetime.now(TZ)
+        if period == "1h":
+            until = now + timedelta(hours=1)
+        elif period == "4h":
+            until = now + timedelta(hours=4)
+        else:
+            until = now.replace(hour=MORNING_HOUR, minute=0, second=0, microsecond=0)
+            if until <= now:
+                until += timedelta(days=1)
+        name = who(cb)
+        try:
+            await zbx_ack(eventid, 32 | 4, f"Заглушил в Telegram до {until:%d.%m %H:%M}: {name}",
+                          suppress_until=int(until.timestamp()))
+        except Exception as e:
+            log.exception("mute")
+            await cb.answer(f"Zabbix не принял: {str(e)[:150]}", show_alert=True)
+            return
+        rec["data"]["muted_until"] = int(until.timestamp())
+        rec["data"]["lines"].append(f"🔕 Заглушено до {until:%H:%M}" + (" (утро)" if period == "am" else "")
+                                    + f" — {html.escape(name)}")
+        await db.save(eventid, rec["chat_id"], rec["message_id"], rec["data"], int(time.time()))
+        await refresh(eventid, rec)
+        await cb.answer("Заглушил")
 
 
 @router.callback_query(F.data.startswith("close:"))
 async def on_close(cb: CallbackQuery):
     eventid = cb.data.split(":")[1]
-    rec = await load(cb, eventid)
-    if not rec:
-        return
-    name = who(cb)
-    try:
-        await zbx_ack(eventid, 1 | 4, f"Закрыл вручную в Telegram: {name}")
-    except Exception as e:
-        log.exception("close")
-        await cb.answer(f"Zabbix не дал закрыть: {str(e)[:150]}", show_alert=True)
-        return
-    rec["data"]["lines"].append(f"✅ Закрыл вручную: {html.escape(name)}, {now_hm()}")
-    await db.save(eventid, rec["chat_id"], rec["message_id"], rec["data"], int(time.time()))
-    await refresh(eventid, rec)
-    await cb.answer("Закрыл")
+    async with event_lock(eventid):
+        rec = await load(cb, eventid)
+        if not rec:
+            return
+        name = who(cb)
+        try:
+            await zbx_ack(eventid, 1 | 4, f"Закрыл вручную в Telegram: {name}")
+        except Exception as e:
+            log.exception("close")
+            await cb.answer(f"Zabbix не дал закрыть: {str(e)[:150]}", show_alert=True)
+            return
+        rec["data"]["lines"].append(f"✅ Закрыл вручную: {html.escape(name)}, {now_hm()}")
+        await db.save(eventid, rec["chat_id"], rec["message_id"], rec["data"], int(time.time()))
+        await refresh(eventid, rec)
+        await cb.answer("Закрыл")
 
 
 @router.callback_query(F.data.startswith("graph:"))
@@ -414,7 +463,8 @@ async def cmd_status(m: Message):
                     break
             main = s["hosts"][0]
             u1, u2 = v.get((main, KEY_ISP1_UTIL)), v.get((main, KEY_ISP2_UTIL))
-            act = {"1": "ISP1 (основной)", "2": "⚠️ ISP2 (резерв)"}.get(active, "нет данных")
+            act = {"1": "ISP1 (основной)", "2": "⚠️ ISP2 (резерв)",
+                   "0": "❔ не удалось определить по маршруту"}.get(active, "нет данных")
             load = ""
             if fresh(u1) and fresh(u2):
                 load = f"\n   загрузка: ISP1 {float(u1['lastvalue']):.0f}%, ISP2 {float(u2['lastvalue']):.0f}% от тарифа"
@@ -497,7 +547,13 @@ async def report_loop():
     if not REPORT_TIME:
         return
     hh, mm = (int(x) for x in REPORT_TIME.split(":"))
-    days = set(range(7)) if REPORT_DAYS in ("daily", "*", "") else {_WD[d.strip()[:3]] for d in REPORT_DAYS.split(",")}
+    if REPORT_DAYS in ("daily", "*", ""):
+        days = set(range(7))
+    else:
+        days = {_WD[d.strip()[:3]] for d in REPORT_DAYS.split(",") if d.strip()[:3] in _WD}
+    if not days:
+        log.error("REPORT_DAYS=%r: не понял дни недели, отчёт выключен", REPORT_DAYS)
+        return
     while True:
         now = datetime.now(TZ)
         nxt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
