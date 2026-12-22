@@ -237,3 +237,13 @@ class ZabbixClient(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(self.zmod.ZabbixError):
             await z.call("x", {})
         await z.close()
+
+
+class StatusText(unittest.TestCase):
+    def test_no_reasons_for_known_provider(self):
+        from config import STATE_TEXT
+        for code in ("1", "11", "21", "31"):
+            self.assertEqual(STATE_TEXT[code], "ISP1 (основной)")
+        for code in ("2", "12", "22", "32"):
+            self.assertEqual(STATE_TEXT[code], "⚠️ ISP2 (резерв)")
+        self.assertIn("оба доступны", STATE_TEXT["0"])
