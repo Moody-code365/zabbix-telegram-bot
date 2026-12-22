@@ -35,11 +35,17 @@ class Base(unittest.IsolatedAsyncioTestCase):
         await main.db.init()
         self.sent = []
 
+        self.offline = False  # True — Telegram недоступен
+
         async def send_message(chat, text, reply_markup=None, reply_to_message_id=None):
+            if self.offline:
+                raise ConnectionError("telegram offline")
             self.sent.append(("send", text, reply_markup, reply_to_message_id))
             return FakeMsg(len(self.sent))
 
         async def edit_message_text(text, chat_id=None, message_id=None, reply_markup=None):
+            if self.offline:
+                raise ConnectionError("telegram offline")
             self.sent.append(("edit", text, reply_markup, None))
 
         main.bot.send_message = send_message
@@ -87,6 +93,39 @@ class AlertFlow(Base):
         self.assertIn("Вернулись на ISP1", replies[0][1])
         self.assertIn("5 мин", replies[0][1])
         self.assertNotIn("5m", replies[0][1])
+
+    async def test_recovery_is_resent_after_telegram_outage(self):
+        await main.process_alert(ALERT)
+        rec = {**ALERT, "event_value": "0", "duration": "5m", "recovery_time": "10:05"}
+        self.offline = True
+        with self.assertRaises(ConnectionError):
+            await main.process_alert(rec)
+        self.offline = False
+        await main.process_alert(rec)  # Zabbix повторил
+        await main.process_alert(rec)
+        self.assertEqual([s[0] for s in self.sent], ["send", "edit", "send"])
+        self.assertEqual(self.sent[1][1].count("Решено в"), 1)
+        self.assertIsNone(self.sent[1][2])  # кнопок больше нет
+
+    async def test_late_alert_after_recovery_is_not_shown_as_open(self):
+        await main.process_alert({**ALERT, "event_value": "0"})
+        await main.process_alert(ALERT)
+        self.assertEqual(len(self.sent), 1)
+        self.assertIsNone(self.sent[0][2])
+
+    async def test_unacknowledge_returns_button(self):
+        await main.process_alert(ALERT)
+        for action, acked in (("acknowledged", True), ("unacknowledged", False)):
+            await main.process_alert({**ALERT, "event_update_status": "1", "event_update_user": "Админ",
+                                      "event_update_action": action})
+            self.assertEqual((await main.db.get("5"))["data"]["acked"], acked)
+
+    async def test_ack_refused_is_not_hidden(self):
+        async def zcall(method, params):
+            raise main.ZabbixError("event.acknowledge: You do not have permission to acknowledge problems.")
+        main.zbx.call = zcall
+        with self.assertRaises(main.ZabbixError):
+            await main.zbx_ack("5", 2 | 4, "x")
 
     async def test_reminder_after_mute_text(self):
         await main.process_alert(ALERT)
