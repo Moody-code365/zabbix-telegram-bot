@@ -56,7 +56,7 @@ def _fresh(it, max_age=600):
 
 
 def title() -> str:
-    return f"📶 <b>Пинг до площадок</b>" + (f" (из: {html.escape(PEER_FROM)})" if PEER_FROM else "")
+    return f"📶 <b>Пинг до площадок</b>" + (f" (из {html.escape(PEER_FROM)})" if PEER_FROM else "")
 
 
 def status_lines(found: list[dict]) -> list[str]:

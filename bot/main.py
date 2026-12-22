@@ -29,11 +29,13 @@ from config import (ALLOWED, BOT_TOKEN, BOT_ZBX_USER, CHAT_ID, DB_PATH,
 import peers
 from report import build_report, cut_lines
 from storage import Storage
+from texts import clean_opdata, zbx_dur
 from zbx import Zabbix, ZabbixError
 
 _WD = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
 SEV = {0: "⚪", 1: "🔵", 2: "🟡", 3: "🟠", 4: "🔴", 5: "⛔"}
-SEV_NAME = {0: "Без класса", 1: "Инфо", 2: "Warning", 3: "Average", 4: "High", 5: "Disaster"}
+SEV_NAME = {0: "без важности", 1: "информация", 2: "предупреждение", 3: "средняя важность",
+            4: "высокая важность", 5: "авария"}
 
 if missing():
     raise SystemExit("Не заполнено в .env: " + ", ".join(missing()))
@@ -208,7 +210,7 @@ async def _process_alert(p: dict, eventid: str):
             d = rec["data"]
             d["resolved"] = True
             d["head"] = "✅ " + d["head"].split(" ", 1)[-1]
-            dur = clean(p.get("duration"))
+            dur = zbx_dur(clean(p.get("duration")))
             d.setdefault("lines", []).append(
                 f"✅ Решено в {esc(p.get('recovery_time')) or now_hm()}" + (f", длилось {html.escape(dur)}" if dur else ""))
             await db.save(eventid, rec["chat_id"], rec["message_id"], d, int(time.time()))
@@ -231,7 +233,7 @@ async def _process_alert(p: dict, eventid: str):
             return  # повтор той же отправки от Zabbix
         if rec["data"].get("acked") or rec["data"].get("resolved"):
             return
-        age = html.escape(clean(p.get("event_age")))
+        age = html.escape(zbx_dur(clean(p.get("event_age"))))
         if rec["data"].get("muted_until") and time.time() >= rec["data"]["muted_until"] - 60:
             text = "🔕 Заглушка закончилась, проблема ещё есть" + (f" (длится {age})" if age else "")
         else:
@@ -246,7 +248,7 @@ async def _process_alert(p: dict, eventid: str):
         sev = 0
     name = esc(p.get("event_name")) or esc(p.get("subject"))
     desc = esc(p.get("trigger_description"))
-    op = esc(p.get("opdata"))
+    op = html.escape(clean_opdata(clean(p.get("opdata"))))
     started = esc(p.get("event_time")) or now_hm()
     head = f"{SEV.get(sev, '⚪')} <b>{name}</b>"
     if desc:

@@ -210,6 +210,14 @@ async def build_report(zbx, tz, hours: int = 24):
         d0 = datetime.fromtimestamp(since, tz).date()
         d1 = datetime.fromtimestamp(until, tz).date()
         d = d0
+        gap = []  # подряд идущие дни без данных — одной строкой
+
+        def flush_gap():
+            if gap:
+                span = f"{gap[0]:%d.%m}" if len(gap) == 1 else f"{gap[0]:%d.%m}–{gap[-1]:%d.%m}"
+                text.append(f"⚪ {span}: нет данных")
+                gap.clear()
+
         while d <= d1:
             cnt = [r for r in rows if datetime.fromtimestamp(r["start"], tz).date() == d]
             big_d = sum(1 for r in cnt if r["sev"] >= 4)
@@ -220,11 +228,13 @@ async def build_report(zbx, tz, hours: int = 24):
             for k, v in res.items():
                 parts.append(f"{html.escape(k)} на резерве {fmt_dur(v)}")
             if d not in data_days and not cnt:
-                text.append(f"⚪ {WD[d.weekday()]} {d:%d.%m}: нет данных")
+                gap.append(d)
             else:
+                flush_gap()
                 mark = "🔴" if big_d else ("🟡" if parts else "✅")
                 text.append(f"{mark} {WD[d.weekday()]} {d:%d.%m}: " + ("; ".join(parts) if parts else "тихо"))
             d += timedelta(days=1)
+        flush_gap()
     text += net_lines
     if peer_lines:
         text += ["", peers.title()] + peer_lines

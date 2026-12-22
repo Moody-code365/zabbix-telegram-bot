@@ -85,6 +85,8 @@ class AlertFlow(Base):
         replies = [s for s in self.sent if s[0] == "send" and s[3]]
         self.assertEqual(len(replies), 1)
         self.assertIn("Вернулись на ISP1", replies[0][1])
+        self.assertIn("5 мин", replies[0][1])
+        self.assertNotIn("5m", replies[0][1])
 
     async def test_reminder_after_mute_text(self):
         await main.process_alert(ALERT)
@@ -92,8 +94,9 @@ class AlertFlow(Base):
         r["data"]["sent"] -= 3600
         r["data"]["muted_until"] = int(time.time()) - 5
         await main.db.save("5", r["chat_id"], r["message_id"], r["data"], NOW)
-        await main.process_alert({**ALERT, "event_age": "4h"})
+        await main.process_alert({**ALERT, "event_age": "4h 2m 1s"})
         self.assertIn("Заглушка закончилась", self.sent[-1][1])
+        self.assertIn("4 ч 2 мин", self.sent[-1][1])
 
     async def test_reminder_not_muted(self):
         await main.process_alert(ALERT)
@@ -249,3 +252,50 @@ class StatusText(unittest.TestCase):
         for code in ("2", "12", "22", "32"):
             self.assertEqual(STATE_TEXT[code], "⚠️ ISP2 (резерв)")
         self.assertIn("оба доступны", STATE_TEXT["0"])
+
+
+class PlainText(Base):
+    def test_durations(self):
+        from texts import zbx_dur
+        self.assertEqual(zbx_dur("6h 0m 11s"), "6 ч 0 мин")
+        self.assertEqual(zbx_dur("1d 2h 3m 4s"), "1 д 2 ч")
+        self.assertEqual(zbx_dur("45s"), "меньше минуты")
+        self.assertEqual(zbx_dur("12m 5s"), "12 мин")
+
+    def test_opdata_no_codes_or_repeats(self):
+        from texts import clean_opdata
+        self.assertEqual(clean_opdata("ISP2 (2), ISP2 (2)"), "ISP2")
+        self.assertEqual(clean_opdata("Сейчас: ISP2 (2)"), "Сейчас: ISP2")
+        self.assertEqual(clean_opdata("82 мс, 0 %"), "82 мс, 0 %")
+
+    async def test_alert_head_russian(self):
+        await main.process_alert({**ALERT, "event_id": "77", "opdata": "ISP2 (2), ISP2 (2)"})
+        text = self.sent[0][1]
+        self.assertIn("высокая важность", text)
+        self.assertNotIn("High", text)
+        self.assertNotIn("(2)", text)
+        self.assertIn("📊 ISP2\n", text)
+
+
+class ReportGaps(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_days_one_line(self):
+        now = int(time.time())
+
+        async def zcall(method, params):
+            if method == "host.get":
+                return [{"hostid": h, "host": h} for h in params["filter"]["host"]]
+            if method == "item.get":
+                if "search" in params:
+                    return []
+                return [{"itemid": k, "key_": k, "value_type": "0"} for k in params["filter"]["key_"]]
+            if method == "history.get" and params["itemids"] == "isp.active":
+                return [{"clock": str(now - 20 * 3600 + i * 600), "value": "1"} for i in range(120)]
+            return []
+
+        class Z:
+            call = staticmethod(zcall)
+
+        cap, png, full = await report.build_report(Z(), main.TZ, 168)
+        gap_lines = [l for l in full.splitlines() if l.startswith("⚪") and "нет данных" in l]
+        self.assertEqual(len(gap_lines), 1, full)
+        self.assertIn("–", gap_lines[0])
