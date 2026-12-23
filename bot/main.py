@@ -22,6 +22,7 @@ from aiogram.types import (BufferedInputFile, CallbackQuery,
 from aiohttp import web
 
 from config import (ALLOWED, BOT_TOKEN, BOT_ZBX_USER, CHAT_ID, DB_PATH,
+                    KEY_INET_LOSS, KEY_INET_RTT,
                     KEY_ISP1_UTIL, KEY_ISP2_UTIL, KEY_ISP_ACTIVE, KEY_ISP_STATE, MORNING_HOUR, STATE_TEXT,
                     NETS, PING_LABEL, REPORT_DAYS,
                     REPORT_HOURS, REPORT_TIME, SITES, TZ, VOIP_LABEL,
@@ -36,6 +37,8 @@ _WD = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
 SEV = {0: "⚪", 1: "🔵", 2: "🟡", 3: "🟠", 4: "🔴", 5: "⛔"}
 SEV_NAME = {0: "без важности", 1: "информация", 2: "предупреждение", 3: "средняя важность",
             4: "высокая важность", 5: "авария"}
+SEV_RED = 4    # с этой важности (🔴 и ⛔) напоминаем, если никто не принял
+SEV_SOUND = 3  # новые тревоги слабее (🟡 и ниже) приходят без звука
 
 if missing():
     raise SystemExit("Не заполнено в .env: " + ", ".join(missing()))
@@ -184,6 +187,13 @@ async def process_alert(p: dict):
         return await _process_alert(p, eventid)
 
 
+def severity(p: dict) -> int:
+    try:
+        return int(clean(p.get("nseverity")) or 0)
+    except ValueError:
+        return 0
+
+
 async def _process_alert(p: dict, eventid: str):
     value = clean(p.get("event_value"))           # 1 — проблема, 0 — решено
     is_update = clean(p.get("event_update_status")) == "1"
@@ -229,7 +239,7 @@ async def _process_alert(p: dict, eventid: str):
             title = esc(p.get("recovery_text")) or f"Решено: {esc(p.get('event_name'))}"
             await tg(bot.send_message, rec["chat_id"], f"✅ <b>{title}</b>"
                      + (f"\nДлилось: {html.escape(dur)}" if dur else ""),
-                     reply_to_message_id=rec["message_id"])
+                     reply_to_message_id=rec["message_id"], disable_notification=True)
             d["recovery_sent"] = True
             await db.save(eventid, rec["chat_id"], rec["message_id"], d, int(time.time()))
         else:
@@ -237,18 +247,19 @@ async def _process_alert(p: dict, eventid: str):
             subject = esc(p.get("subject")) or esc(p.get("event_name"))
             body = esc(p.get("message"))
             text = f"✅ <b>{subject}</b>\n{body}".strip()
-            msg = await tg(bot.send_message, CHAT_ID, text)
+            # про красную аварию это первое сообщение, поэтому со звуком
+            msg = await tg(bot.send_message, CHAT_ID, text, disable_notification=severity(p) < SEV_RED)
             if eventid:
                 # запоминаем: если сам алерт дойдёт позже, не показываем его как открытый
                 await db.save(eventid, CHAT_ID, msg.message_id,
                               {"head": text, "lines": [], "resolved": True, "recovery_sent": True}, int(time.time()))
         return
 
-    # 3) Напоминание (шаг 2 действия: через 30 мин никто не принял)
+    # 3) Напоминание (шаг 2 действия: через 30 мин никто не принял), только о красных тревогах
     if rec:
         if time.time() - rec["data"].get("sent", 0) < 20 * 60:
             return  # повтор той же отправки от Zabbix
-        if rec["data"].get("acked") or rec["data"].get("resolved"):
+        if rec["data"].get("acked") or rec["data"].get("resolved") or severity(p) < SEV_RED:
             return
         age = html.escape(zbx_dur(clean(p.get("event_age"))))
         if rec["data"].get("muted_until") and time.time() >= rec["data"]["muted_until"] - 60:
@@ -259,10 +270,7 @@ async def _process_alert(p: dict, eventid: str):
         return
 
     # 4) Новая проблема
-    try:
-        sev = int(clean(p.get("nseverity")) or 0)
-    except ValueError:
-        sev = 0
+    sev = severity(p)
     name = esc(p.get("event_name")) or esc(p.get("subject"))
     desc = esc(p.get("trigger_description"))
     op = html.escape(clean_opdata(clean(p.get("opdata"))))
@@ -286,7 +294,8 @@ async def _process_alert(p: dict, eventid: str):
     data = {"head": head, "lines": [], "acked": False, "resolved": False,
             "manual_close": manual_close, "sent": time.time(), "name": name}
     chat = CHAT_ID
-    msg = await tg(bot.send_message, chat, render(data), reply_markup=keyboard(eventid, data))
+    msg = await tg(bot.send_message, chat, render(data), reply_markup=keyboard(eventid, data),
+                   disable_notification=sev < SEV_SOUND)
     if eventid:
         await db.save(eventid, chat, msg.message_id, data, int(time.time()))
 
@@ -468,6 +477,9 @@ async def last_values(hosts: list[str], keys: list[str]) -> dict:
     return {(names[i["hostid"]], i["key_"]): i for i in its}
 
 
+LOAD_MAX_AGE = 180  # загрузка считается раз в минуту; старше 3 минут — роутер уже молчит, не показываем
+
+
 def fresh(item, max_age=600):
     return item and int(item.get("lastclock") or 0) > time.time() - max_age
 
@@ -498,20 +510,23 @@ async def cmd_status(m: Message):
                     act = STATE_TEXT[st["lastvalue"]]
                     break
             load = ""
-            if fresh(u1) and fresh(u2):
+            if fresh(u1, LOAD_MAX_AGE) and fresh(u2, LOAD_MAX_AGE):
                 load = f"\n   загрузка: ISP1 {float(u1['lastvalue']):.0f}%, ISP2 {float(u2['lastvalue']):.0f}% от тарифа"
             lines.append(f"\n<b>{html.escape(s['title'])}</b>: сидим на {act}{load}")
         for net in NETS:
-            keys = [k for k in (net["rtt"], net["loss"], net["vup"], net["vrtt"]) if k]
+            keys = [k for k in (net["rtt"], net["loss"], net["vup"], net["vrtt"], KEY_INET_RTT, KEY_INET_LOSS) if k]
             n = await last_values([net["host"]], keys) if keys else {}
-            g, gl = n.get((net["host"], net["rtt"])), n.get((net["host"], net["loss"]))
+            g, gl, label = n.get((net["host"], net["rtt"])), n.get((net["host"], net["loss"])), PING_LABEL
+            if fresh(n.get((net["host"], KEY_INET_RTT))):  # пинг через текущего провайдера точнее
+                g, gl = n[(net["host"], KEY_INET_RTT)], n.get((net["host"], KEY_INET_LOSS))
+                label = "Интернет"
             rc, rr = n.get((net["host"], net["vup"])), n.get((net["host"], net["vrtt"]))
             src = f" из {html.escape(net['from'])}" if net["from"] else ""
             lines.append(f"\n🌐 <b>Связь{src}</b> (через текущего провайдера)")
             if not (fresh(g) or fresh(rc)):
                 lines.append("   нет данных")
             if fresh(g):
-                lines.append(f"   {html.escape(PING_LABEL)}: {float(g['lastvalue']) * 1000:.0f} мс"
+                lines.append(f"   {html.escape(label)}: {float(g['lastvalue']) * 1000:.0f} мс"
                              + (f", потери {float(gl['lastvalue']):.0f}%" if fresh(gl) else ""))
             if fresh(rc):
                 total = f" из {VOIP_TOTAL}" if VOIP_TOTAL else ""
