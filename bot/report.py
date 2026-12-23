@@ -1,5 +1,6 @@
 """Отчёт по расписанию (по умолчанию неделя): проблемы, провайдеры, связь, график загрузки."""
 import asyncio
+import bisect
 import html
 import io
 import time
@@ -48,6 +49,18 @@ def _time_on(values: list[tuple[int, float]], target: float, until: int) -> int:
         if v == target:
             total += min(nxt[0] - t, 600)  # дырку в данных больше 10 мин не считаем
     return total
+
+
+def _ping_blocked(up: list[tuple[int, float]], link: list[tuple[int, float]], step: int = 90):
+    """Проверка «в момент t пинг не проходил, но связь была». Измерения идут раз в минуту, но не секунда в секунду."""
+    down = [t for t, v in up if v == 0.0]
+    alive = [t for t, v in link if v == 1.0]
+
+    def near(ts, t):
+        i = bisect.bisect_left(ts, t - step)
+        return i < len(ts) and ts[i] <= t + step
+
+    return lambda t: near(down, t) and near(alive, t)
 
 
 async def build_report(zbx, tz, hours: int = 24):
@@ -165,6 +178,11 @@ async def build_report(zbx, tz, hours: int = 24):
         rtt = await _hist(zbx, f["rtt"], since)
         loss = await _hist(zbx, f["loss"], since)
         up = await _hist(zbx, f["up"], since)
+        link = await _hist(zbx, f["link"], since)
+        if link:  # пинг закрыт, а связь есть — это не потери и не падение
+            blocked = _ping_blocked(up, link)
+            loss = [(t, v) for t, v in loss if not blocked(t)]
+            up = _merge(link, up)  # link.up точнее; пинг — только там, где link.up ещё не было
         parts = []
         okr = [v for _, v in rtt if v > 0]
         if okr:

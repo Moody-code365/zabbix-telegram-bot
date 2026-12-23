@@ -243,6 +243,57 @@ class ReportBuild(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("всё время на ISP1", full)
 
 
+class PeerPing(unittest.IsolatedAsyncioTestCase):
+    """Пинг до площадки закрыт, а связь есть (link.up = 1): это не падение."""
+
+    def _found(self, up, loss, link):
+        def it(v):
+            return None if v is None else {"lastvalue": v, "lastclock": str(int(time.time()))}
+        return [{"label": "Офис 2 ISP1", "rtt": it("0"), "loss": it(loss), "up": it(up), "link": it(link)}]
+
+    def test_status_line(self):
+        import peers
+        self.assertEqual(peers.status_lines(self._found("0", "100", "1")),
+                         ["• Офис 2 ISP1: связь есть, но пинг не проходит"])
+        for link in ("0", None):  # связи нет совсем или link.up не настроен — как раньше
+            self.assertEqual(peers.status_lines(self._found("0", "100", link)),
+                             ["• Офис 2 ISP1: ❌ не отвечает, потери 100%"])
+        self.assertEqual(peers.status_lines(self._found("1", "0", "1")), ["• Офис 2 ISP1: потери 0%"])
+
+    async def _report(self, link):
+        now = int(time.time())
+        hist = {"up": "0", "loss": "100", "link": link}
+
+        async def zcall(method, params):
+            if method == "host.get":
+                return [{"hostid": h, "host": h} for h in params["filter"]["host"]]
+            if method == "item.get" and "search" in params:
+                keys = {"icmpping[203.0.113.10,3]": "up", "icmppingloss[203.0.113.10,5]": "loss",
+                        "link.up[203.0.113.10]": "link"}
+                return [{"itemid": i, "key_": k, "value_type": "3"} for k, i in keys.items() if hist[i] is not None]
+            if method == "history.get" and params["itemids"] in hist:
+                # последний час из двух: до этого пинг проходил
+                shift = {"up": 0, "loss": 3, "link": 30}[params["itemids"]]
+                ok = {"up": "1", "loss": "0", "link": "1"}[params["itemids"]]
+                return [{"clock": str(now - 7200 + i * 60 + shift), "value": ok if i < 60 else hist[params["itemids"]]}
+                        for i in range(119)]
+            return []
+
+        class Z:
+            call = staticmethod(zcall)
+
+        return (await report.build_report(Z(), main.TZ, 24))[2]
+
+    async def test_report(self):
+        blocked = await self._report("1")
+        self.assertIn("средние потери 0.0%", blocked)
+        self.assertNotIn("не отвечал", blocked)
+        for link in ("0", None):  # настоящее падение остаётся в отчёте
+            down = await self._report(link)
+            self.assertIn("не отвечал", down)
+            self.assertNotIn("средние потери 0.0%", down)
+
+
 class ZabbixClient(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         from aiohttp import web
