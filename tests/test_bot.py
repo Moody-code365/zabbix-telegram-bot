@@ -37,9 +37,12 @@ class Base(unittest.IsolatedAsyncioTestCase):
 
         self.offline = False  # True — Telegram недоступен
 
-        async def send_message(chat, text, reply_markup=None, reply_to_message_id=None):
+        self.silent = []  # для каждого нового сообщения: пришло ли оно без звука
+
+        async def send_message(chat, text, reply_markup=None, reply_to_message_id=None, disable_notification=False):
             if self.offline:
                 raise ConnectionError("telegram offline")
+            self.silent.append(disable_notification)
             self.sent.append(("send", text, reply_markup, reply_to_message_id))
             return FakeMsg(len(self.sent))
 
@@ -144,6 +147,38 @@ class AlertFlow(Base):
         await main.db.save("5", r["chat_id"], r["message_id"], r["data"], NOW)
         await main.process_alert({**ALERT, "event_age": "30m"})
         self.assertIn("Никто не принял", self.sent[-1][1])
+
+    async def test_reminder_only_for_red(self):
+        for sev, count in (("2", 1), ("3", 1), ("4", 2), ("5", 2)):
+            self.sent.clear()
+            alert = {**ALERT, "event_id": "9" + sev, "nseverity": sev}
+            await main.process_alert(alert)
+            r = await main.db.get(alert["event_id"])
+            r["data"]["sent"] -= 3600
+            await main.db.save(alert["event_id"], r["chat_id"], r["message_id"], r["data"], NOW)
+            await main.process_alert({**alert, "event_age": "30m"})
+            self.assertEqual(len(self.sent), count, f"важность {sev}")
+
+    async def test_second_step_still_delivers_lost_alert(self):
+        # первая отправка до бота не дошла: второй шаг показывает саму тревогу, даже не красную
+        await main.process_alert({**ALERT, "nseverity": "3", "event_age": "30m"})
+        self.assertIn("упал ISP1", self.sent[0][1])
+        self.assertIsNotNone(self.sent[0][2])
+
+    async def test_sound(self):
+        for sev, silent in (("2", True), ("3", False), ("4", False), ("5", False)):
+            self.silent.clear()
+            alert = {**ALERT, "event_id": "8" + sev, "nseverity": sev}
+            await main.process_alert(alert)
+            await main.process_alert({**alert, "event_value": "0", "duration": "5m"})
+            self.assertEqual(self.silent, [silent, True], f"важность {sev}")
+
+    async def test_post_factum_sound(self):
+        # об этой аварии раньше ничего не приходило, поэтому красная приходит со звуком
+        for sev, silent in (("4", False), ("2", True)):
+            self.silent.clear()
+            await main.process_alert({"event_id": "7" + sev, "event_value": "0", "nseverity": sev, "subject": "x"})
+            self.assertEqual(self.silent, [silent])
 
     async def test_post_factum_without_original(self):
         await main.process_alert({"event_id": "77", "event_value": "0", "subject": "Офис был без интернета",
@@ -342,6 +377,44 @@ class StatusText(unittest.TestCase):
         for code in ("2", "12", "22", "32"):
             self.assertEqual(STATE_TEXT[code], "⚠️ ISP2 (резерв)")
         self.assertIn("оба доступны", STATE_TEXT["0"])
+
+
+class Status(Base):
+    """/status: пинг через текущего провайдера и только свежая загрузка."""
+
+    async def _status(self, items):
+        async def zcall(method, params):
+            if method == "host.get":
+                return [{"hostid": h, "host": h} for h in params["filter"]["host"]]
+            if method == "item.get" and "filter" in params and "key_" in params["filter"]:
+                return [{"hostid": h, "key_": k, "lastvalue": v, "lastclock": str(int(time.time()) - age)}
+                        for (h, k), (v, age) in items.items()
+                        if h in params["hostids"] and k in params["filter"]["key_"]]
+            return []
+        main.zbx.call = zcall
+        out = []
+
+        class M:
+            from_user = type("U", (), {"id": 1})()
+
+            async def answer(self, text):
+                out.append(text)
+        await main.cmd_status(M())
+        return out[0]
+
+    async def test_current_provider_ping(self):
+        google = {("net", "ping.rtt"): ("0.086", 30), ("net", "ping.loss"): ("0", 30)}
+        text = await self._status(google)
+        self.assertIn("86 мс, потери 0%", text)
+        text = await self._status({**google, ("net", "inet.rtt"): ("0.016", 30), ("net", "inet.loss"): ("10", 30)})
+        self.assertIn("16 мс, потери 10%", text)
+        self.assertNotIn("86 мс", text)
+
+    async def test_old_load_is_hidden(self):
+        base = {("r1", "isp.active"): ("1", 30)}
+        for age, shown in ((60, True), (400, False)):
+            text = await self._status({**base, ("r1", "isp1.util"): ("3", age), ("r1", "isp2.util"): ("1", age)})
+            self.assertEqual("загрузка" in text, shown, text)
 
 
 class PlainText(Base):

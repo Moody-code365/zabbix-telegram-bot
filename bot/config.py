@@ -69,6 +69,10 @@ STATE_TEXT = {
 
 # Проверки интернета по площадкам (необязательно): см. _nets() ниже и .env.example
 PING_LABEL = _env("PING_LABEL", "Интернет")   # что пингуем, например Google
+# Пинг и потери через того провайдера, на котором офис сейчас (см. docs/zabbix-setup.md).
+# Если такие элементы есть на хосте проверок, /status и отчёт берут их вместо PING_*_KEY
+KEY_INET_RTT = _env("KEY_INET_RTT", "inet.rtt")
+KEY_INET_LOSS = _env("KEY_INET_LOSS", "inet.loss")
 
 # Пинг до других площадок (необязательно): "Название=хост@адрес;..." — см. bot/peers.py
 PEER_PINGS = _env("PEER_PINGS")

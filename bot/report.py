@@ -7,8 +7,8 @@ import time
 from datetime import datetime, timedelta
 
 import peers
-from config import (KEY_ISP1_UTIL, KEY_ISP2_UTIL, KEY_ISP_ACTIVE, NETS, PING_LABEL, SITES,
-                    VOIP_LABEL, VOIP_TOTAL)
+from config import (KEY_INET_LOSS, KEY_INET_RTT, KEY_ISP1_UTIL, KEY_ISP2_UTIL, KEY_ISP_ACTIVE,
+                    NETS, PING_LABEL, SITES, VOIP_LABEL, VOIP_TOTAL)
 
 
 SEV_EMOJI = {2: "🟡", 3: "🟠", 4: "🔴", 5: "⛔"}
@@ -150,10 +150,14 @@ async def build_report(zbx, tz, hours: int = 24):
     # --- интернет и телефония, по каждой площадке ---
     net_lines = []
     for net in NETS:
-        keys = [k for k in (net["rtt"], net["loss"], net["vup"], net["vrtt"]) if k]
+        keys = [k for k in (net["rtt"], net["loss"], net["vup"], net["vrtt"], KEY_INET_RTT, KEY_INET_LOSS) if k]
         items = await _items(zbx, net["host"], keys) if keys else {}
         g = await _hist(zbx, items.get(net["rtt"]), since)
         gl = await _hist(zbx, items.get(net["loss"]), since)
+        # пинг через текущего провайдера точнее; обычный — только там, где его ещё не было
+        cur = await _hist(zbx, items.get(KEY_INET_RTT), since)
+        g = _merge(cur, g)
+        gl = _merge(await _hist(zbx, items.get(KEY_INET_LOSS), since), gl)
         rc = await _hist(zbx, items.get(net["vup"]), since)
         rr = await _hist(zbx, items.get(net["vrtt"]), since)
         clocks += [t for t, _ in g + rc]
@@ -163,7 +167,7 @@ async def build_report(zbx, tz, hours: int = 24):
             net_lines.append("   нет данных")
         okg = [v for _, v in g if v > 0]
         if okg:
-            txt = f"   {PING_LABEL}: в среднем {sum(okg) / len(okg) * 1000:.0f} мс"
+            txt = f"   {'Интернет' if cur else PING_LABEL}: в среднем {sum(okg) / len(okg) * 1000:.0f} мс"
             if gl:
                 txt += f", худшие потери {max(v for _, v in gl):.0f}%"
             net_lines.append(txt)
